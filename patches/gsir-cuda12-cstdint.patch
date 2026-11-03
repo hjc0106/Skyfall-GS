@@ -1,0 +1,40 @@
+diff --git a/gs-ir/src/pbr_utils.cuh b/gs-ir/src/pbr_utils.cuh
+index 9dfd726..42baceb 100644
+--- a/gs-ir/src/pbr_utils.cuh
++++ b/gs-ir/src/pbr_utils.cuh
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <cstdint>
+ #include <curand.h>
+ #include <curand_kernel.h>
+ 
+diff --git a/gs-ir/src/utils.h b/gs-ir/src/utils.h
+index 74639d8..7f9b363 100644
+--- a/gs-ir/src/utils.h
++++ b/gs-ir/src/utils.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include <cstdint>
+ #include <math.h>
+ #include <vector_functions.h>
+ #include <vector_types.h>
+diff --git a/submodules/diff-gaussian-rasterization/cuda_rasterizer/rasterizer_impl.h b/submodules/diff-gaussian-rasterization/cuda_rasterizer/rasterizer_impl.h
+index bc3f0ec..299a481 100644
+--- a/submodules/diff-gaussian-rasterization/cuda_rasterizer/rasterizer_impl.h
++++ b/submodules/diff-gaussian-rasterization/cuda_rasterizer/rasterizer_impl.h
+@@ -11,6 +11,8 @@
+ 
+ #pragma once
+ 
++#include <cstdint>
++
+ #include <iostream>
+ #include <vector>
+ #include "rasterizer.h"
+@@ -71,4 +73,4 @@ namespace CudaRasterizer
+ 		T::fromChunk(size, P);
+ 		return ((size_t)size) + 128;
+ 	}
+-};
+\ No newline at end of file
++};

@@ -1,0 +1,2 @@
+# Patch context includes the original source's whitespace verbatim.
+*.patch -whitespace

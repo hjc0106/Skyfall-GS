@@ -1,0 +1,20 @@
+# PyTorch/torchvision are supplied by the host CUDA environment (tested: 2.11/0.26 cu128).
+numpy==2.2.6
+scipy==1.15.3
+plyfile==1.1.5
+Pillow==12.3.0
+opencv-python==5.0.0.93
+matplotlib==3.10.9
+OpenEXR==3.5.2
+tqdm==4.70.1
+PyYAML==6.0.3
+ninja==1.13.2
+diffusers==0.30.3
+transformers==4.44.2
+accelerate==0.34.2
+safetensors==0.5.3
+sentencepiece==0.2.0
+kornia==0.7.3
+imageio==2.36.0
+trimesh==4.5.3
+lpips==0.1.4

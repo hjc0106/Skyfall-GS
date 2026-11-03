@@ -1,0 +1,15 @@
+diff --git a/cuda_rasterizer/rasterizer_impl.h b/cuda_rasterizer/rasterizer_impl.h
+index f510f8c..2f07934 100644
+--- a/cuda_rasterizer/rasterizer_impl.h
++++ b/cuda_rasterizer/rasterizer_impl.h
+@@ -11,6 +11,10 @@
+ 
+ #pragma once
+ 
++#include <cstdint>
++#include <stdint.h>
++#include <cstddef>
++
+ #include <iostream>
+ #include <vector>
+ #include "rasterizer.h"

@@ -13,3 +13,6 @@
 [submodule "submodules/simple-knn"]
 	path = submodules/simple-knn
 	url = https://github.com/camenduru/simple-knn.git
+[submodule "third_party/GS-IR"]
+	path = third_party/GS-IR
+	url = https://github.com/lzhnb/GS-IR.git

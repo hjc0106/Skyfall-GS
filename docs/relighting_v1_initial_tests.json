@@ -1,0 +1,106 @@
+{
+  "date_local": "2026-11-03",
+  "timezone": "Asia/Shanghai",
+  "branch": "skyfall-gs-relighting-v1",
+  "unit_and_interface_tests": {
+    "count": 5,
+    "passed": true,
+    "command": "python -m unittest discover -s tests -p 'test_chaos_relight_*.py' -v",
+    "FLUX_sampler_test": "CPU schedule/pack/unpack with zero predictor; no pretrained inference"
+  },
+  "CPU_data_checks": {
+    "CPU_checks_passed": true,
+    "actual_split": {
+      "train": 53,
+      "validation": 12,
+      "test": 10
+    },
+    "camera_identity_preserved": true,
+    "max_scaled_projection_difference_px": 5.684341886080802e-14,
+    "frozen_files_checked": 91,
+    "geometry_frozen_fields_match_all_adapters": true,
+    "trajectories": {
+      "topdown": 288,
+      "horizontal_orbit": 432
+    },
+    "FlowEdit_planned_jobs": 54,
+    "FlowEdit_seed_shared_across_n_max_comparison": true,
+    "FLUX_shard_header_checks": [
+      {
+        "component": "transformer",
+        "file": "diffusion_pytorch_model-00001-of-00003.safetensors",
+        "bytes": 9983040304
+      },
+      {
+        "component": "transformer",
+        "file": "diffusion_pytorch_model-00002-of-00003.safetensors",
+        "bytes": 9949328904
+      },
+      {
+        "component": "transformer",
+        "file": "diffusion_pytorch_model-00003-of-00003.safetensors",
+        "bytes": 3870584832
+      },
+      {
+        "component": "text_encoder_2",
+        "file": "model-00001-of-00002.safetensors",
+        "bytes": 4994582224
+      },
+      {
+        "component": "text_encoder_2",
+        "file": "model-00002-of-00002.safetensors",
+        "bytes": 4530066360
+      },
+      {
+        "component": "text_encoder",
+        "file": "model.safetensors",
+        "bytes": 246144352
+      },
+      {
+        "component": "vae",
+        "file": "diffusion_pytorch_model.safetensors",
+        "bytes": 167666902
+      }
+    ],
+    "GPU_tests_run": false,
+    "import_render_gate_passed": false,
+    "training_started": false
+  },
+  "CUDA_extensions": {
+    "GSIR_rasterizer": "built_and_imported",
+    "gs_ir": "built_and_imported",
+    "nvdiffrast": "built_and_imported",
+    "CUDA_kernels_executed": false
+  },
+  "tokenizers": {
+    "CLIP_local_load": "passed",
+    "T5_local_load": "passed"
+  },
+  "commits": {
+    "GSIR": "e5a030b3957c11bb70d893cbb74835065d87ee72",
+    "FlowEdit": "e0f2e0ade726e9acb6e6be7d039f629dce5cb529",
+    "nvdiffrast": "253ac4fcea7de5f396371124af597e6cc957bfae"
+  },
+  "patches_sha256": {
+    "gsir-cuda12-cstdint.patch": "e7a5128d00c3da6a98e348a2e3cc5ea6b0a88f24f47ea6176131e89f4a7c6466",
+    "skyfall-cuda12-cstdint.patch": "0235c46198a19001469c86dc88ebfb72276a9ddeaddab472b3916cc6b4e5d298"
+  },
+  "GPU_tests": "not_run_all_8_A100_busy",
+  "training_started": false,
+  "full_training_pipeline_implemented": false,
+  "implementation_remaining": [
+    "official_scene_GPU_smoke",
+    "renderer_import_gate",
+    "alpha_depth_visibility_masks",
+    "normal_material_training_loops_and_baking",
+    "world_directional_light_and_geometric_shadows",
+    "SH_training_loop_and_cross_view_loss",
+    "HDR_outputs_ablation_and_videos"
+  ],
+  "clean_staged_snapshot": {
+    "unit_and_interface_tests_passed": 5,
+    "real_data_verification_passed": true,
+    "historical_uncommitted_scripts_required": false,
+    "only_external_sampler_used": "pinned FlowEdit submodule"
+  }
+}
