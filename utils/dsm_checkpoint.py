@@ -51,8 +51,9 @@ def capture_stage1(gaussians, dataset, opt, runtime):
                           if (Path(dataset.source_path) / name).exists()},
         'coordinates': registration.read_text() if registration and registration.is_file() else None,
         'clone_conf_scale': gaussians.dsm_clone_conf_scale,
-        'model_aux': {name: getattr(gaussians, name) for name in
-                      ('xyz_gradient_accum_abs', 'xyz_gradient_accum_abs_max', 'filter_3D')},
+        'model_aux': (gaussians.model_aux() if hasattr(gaussians, 'model_aux') else
+                      {name: getattr(gaussians, name) for name in
+                       ('xyz_gradient_accum_abs', 'xyz_gradient_accum_abs_max', 'filter_3D')}),
         'runtime': runtime,
         'rng': {'python': random.getstate(), 'numpy': np.random.get_state(),
                 'torch': torch.get_rng_state(), 'cuda': torch.cuda.get_rng_state_all()},

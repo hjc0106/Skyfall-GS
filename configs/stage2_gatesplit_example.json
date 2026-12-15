@@ -1,0 +1,54 @@
+{
+  "description": "Stage 2 interleaved curriculum (FlowEdit IDU + 2x Zoom SR with observation-gated split) recipe template.",
+  "source_path": "data/JAX_068",
+  "python": "scripts/run_sr_with_obs_gate.sh",
+  "samples_per_pose": 2,
+  "gpu_indices": [0],
+  "dsm_geometry": {
+    "prior_npz": "outputs/jax068/dsm_stereo_world.npz",
+    "depth_weight": 0.05,
+    "coverage_weight": 0.05,
+    "guard_weight": 0.005,
+    "guard_clearance_m": 3.0,
+    "warmup_steps": 500
+  },
+  "observation_gate": {
+    "mem_visible_subset": 1,
+    "dens_maxgrad_frac": 0.01,
+    "dens_screen_split_px": 8,
+    "dens_gate_obs_k": 12,
+    "dens_gate_tol_m": 0.5,
+    "dens_gate_split_only": 1,
+    "dens_max_points": 14000000
+  },
+  "stages": {
+    "high_and_sr1": {
+      "base_checkpoint": "outputs/jax068/stage1/chkpnt30000.pth",
+      "elevations": [85.0, 75.0, 65.0, 55.0, 45.0],
+      "sr": {
+        "2": {
+          "steps": 21600,
+          "densify_until": 14000
+        }
+      },
+      "output_dir": "outputs/jax068/high_training"
+    },
+    "low_idu": {
+      "base_checkpoint": "outputs/jax068/high_training/sr2_train/chkpnt101600.pth",
+      "base_iterations": 101600,
+      "elevations": [35.0, 25.0, 17.7181],
+      "output_dir": "outputs/jax068/low_training"
+    },
+    "sr2_full": {
+      "base_checkpoint": "outputs/jax068/low_training/curriculum/e07_17.7181/gs/chkpnt131600.pth",
+      "base_iterations": 131600,
+      "sr": {
+        "2": {
+          "steps": 17280,
+          "densify_until": 14000
+        }
+      },
+      "output_dir": "outputs/jax068/sr2_training"
+    }
+  }
+}

@@ -265,6 +265,9 @@ def mix_init_with_dsm(pcd: BasicPointCloud, dsm_path: str, cameras: list, opt) -
     ch, cw = int(raw["coarse_h"]), int(raw["coarse_w"])
     surface_t = float(getattr(opt, "dsm_surface_thresh", 3.0))
     max_pts = int(getattr(opt, "dsm_max_init_points", 65536))
+    mode = getattr(opt, "dsm_init_mode", "replace_budgeted")
+    if mode not in ("replace_budgeted", "surface_coverage"):
+        raise ValueError("Unknown DSM initialization mode: " + str(mode))
     tang = float(getattr(opt, "dsm_tangent_scale", 0.5))
     nscale = float(getattr(opt, "dsm_normal_scale", 0.2))
     rng = np.random.default_rng(int(getattr(opt, "dsm_seed", 0)))
@@ -299,7 +302,9 @@ def mix_init_with_dsm(pcd: BasicPointCloud, dsm_path: str, cameras: list, opt) -
             cand_c.append(c)
     cand_r = np.asarray(cand_r, dtype=np.int32)
     cand_c = np.asarray(cand_c, dtype=np.int32)
-    n_dsm = min(n_replace, max_pts, len(cand_r))
+    n_dsm = min(max_pts, len(cand_r))
+    if mode == "replace_budgeted":
+        n_dsm = min(n_replace, n_dsm)
     pick = _stratified_sample(cand_r, cand_c, H, W, n_dsm, rng)
     sel_r, sel_c = cand_r[pick], cand_c[pick]
     n_dsm = len(sel_r)
@@ -312,7 +317,7 @@ def mix_init_with_dsm(pcd: BasicPointCloud, dsm_path: str, cameras: list, opt) -
     dsm_c = conf[sel_r, sel_c]
     dsm_aid = (sel_r // step) * cw + (sel_c // step)
 
-    if xyz[keep_sfm].shape[0] > 0:
+    if np.any(keep_sfm | near):
         from scipy.spatial import cKDTree
         tree = cKDTree(xyz[keep_sfm | near])
         _, nn = tree.query(dsm_xyz, k=1)
@@ -365,7 +370,7 @@ def mix_init_with_dsm(pcd: BasicPointCloud, dsm_path: str, cameras: list, opt) -
 
 def add_dsm_losses(loss, gaussians, prior, opt, iteration, is_idu=False):
     """Source C surface term. Stage 2 never implicitly enables this loss."""
-    if is_idu or prior is None or not getattr(opt, 'dsm_surface', True):
+    if is_idu or prior is None or getattr(opt, 'dsm_geometry', False) or not getattr(opt, 'dsm_surface', True):
         return loss, {}
     coefficient = float(getattr(opt, 'lambda_dsm_surface', 0.05)) * dsm_loss_scale(iteration, opt)
     if coefficient <= 0 or not gaussians.dsm_confidence.numel():

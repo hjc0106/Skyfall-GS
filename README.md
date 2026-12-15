@@ -1,394 +1,152 @@
-> **Stage 1 DSM 分支使用指南（中文）**：环境安装、数据准备、B/C 开关、A/B/C 冒烟、完整训练、恢复与评估，请阅读 [README_STAGE1_DSM.md](README_STAGE1_DSM.md)。
+# Skyfall-GS (`dsm-gatesplit-tonegrid`)
 
-<p align="center">
-  <h1 align="center"><img src="./assets/logo.png" align="top" width="38" height="38" />&nbspSkyfall-GS: Synthesizing Immersive 3D Urban Scenes from Satellite Imagery</h1>
-  <p align="center">
-    <a href="https://jayinnn.dev/"><strong>Jie-Ying Lee</strong></a> ·
-    <a href="https://www.linkedin.com/in/yi-ruei-liu"><strong>Yi-Ruei Liu</strong></a> ·
-    <a href="https://www.linkedin.com/in/shr-ruei-tsai"><strong>Shr-Ruei Tsai</strong></a> ·
-    <a href="https://openreview.net/profile?id=~Wei-Cheng_Chang3"><strong>Wei-Cheng Chang</strong></a> ·
-    <a href="https://kkennethwu.github.io/"><strong>Chung-Ho Wu</strong></a>
-    <br>
-    <a href="https://jiewenchan.github.io/"><strong>Jiewen Chan</strong></a> ·
-    <a href="https://ericzzj1989.github.io/"><strong>Zhenjun Zhao</strong></a> ·
-    <a href="https://hubert0527.github.io/"><strong>Chieh Hubert Lin</strong></a> ·
-    <a href="https://yulunalexliu.github.io/"><strong>Yu-Lun Liu</strong></a>
-  </p>
-  <h3 align="center"><strong>ECCV 2026</strong> | <a href="https://skyfall-gs.jayinnn.dev/">🌐 Project Page</a> | <a href="https://arxiv.org/abs/2510.15869">📄 Paper</a> | <a href="https://huggingface.co/datasets/jayinnn/Skyfall-GS-datasets">🤗 Datasets</a> | <a href="https://huggingface.co/datasets/jayinnn/Skyfall-GS-eval">🤗 Eval Data</a> | <a href="https://huggingface.co/jayinnn/Skyfall-GS-ply">🤗 PLY Models</a></h3>
-</p>
-<div align="center">
-  <a href="https://www.youtube.com/watch?v=zj2-aGSe6ao">
-    <img src="https://img.youtube.com/vi/zj2-aGSe6ao/hqdefault.jpg" alt="Skyfall-GS Teaser Video" width="75%">
-  </a>
-</div>
+This branch implements our clean, end-to-end satellite-to-ground 3D Gaussian Splatting pipeline built on top of [Skyfall-GS](https://skyfall-gs.jayinnn.dev/):
 
-<br>
+1. **(a) DSM-Guided Initialization**: Multi-date satellite imagery + pure-satellite metric stereo DSM (e.g., SeasonStereo registered strictly via `scene.loc` and sparse COLMAP SfM points) supervise initial 3DGS $\mathcal{G}_0$ with color/MoGe pseudo-depth ($\mathcal{L}_{\mathrm{rgb}} + \mathcal{L}_{\mathrm{moge}}$), metric DSM depth & coverage ($\mathcal{L}_{\mathrm{depth}} + \mathcal{L}_{\mathrm{cov}}$), and height-envelope floater guard ($\mathcal{L}_{\mathrm{guard}}$).
+2. **(b) Interleaved Curriculum & Parent-GS $2\times$ SR**: Progressive descending-elevation curriculum ($85^\circ \to 45^\circ \to \text{SR1} \to 35^\circ \to 17.7^\circ \to \text{SR2}$) interleaving FlowEdit IDU with parent-GS-guided $2\times$ super-resolution (`Qwen3-VL` semantic prompts + depth-guided neighbor warping + `DLoRAL` $2\times$ SR).
+3. **(c) Observation-Gated Densification, Low-Frequency 3D Tone Grid & EWA Anti-Aliasing**:
+   - **Observation-Gated Split (`scene/obs_gate.py`)**: During SR1/SR2, screen-space splitting ($\sigma_{\mathrm{scr}} \ge 8\text{ px}$, top-1% max-grad) is gated to multi-view well-observed Gaussians ($n_{\mathrm{obs}}(g) \ge K$, $K=12$) to prevent single-view overfit holes, paired with `MEM_VISIBLE_SUBSET=1` visible-subset rendering.
+   - **Stage 3a Photometric Calibration (`scripts/finetune_photometric.py`)**: Geometry-frozen SH0 + `appearance_mlp` calibration on training satellite photos with high-pass preservation.
+   - **Stage 3b Low-Frequency 3D Tone Grid (`scene/tone_grid.py`, `scripts/train_tone_grid.py`)**: Coarse `2.0 m` 3D voxel affine gain/bias field wrapping `appearance_mlp`, self-distilled from multi-date mean-embedding low-frequency tone ($\sigma=8$) and reference-embedding high-frequency detail ($\sigma=4$) with 3D TV smoothness (zero GES supervision).
+   - **2D EWA Anti-Aliasing (`scripts/render_orbit.py`, `render_video.py`)**: Energy-conserving `kernel_size=1.0` screen-space EWA low-pass filtering eliminates sub-pixel aliasing and spotting at $17.7^\circ$ oblique views.
 
-> Synthesizing large-scale, explorable, and geometrically accurate 3D urban scenes is a challenging yet valuable task in providing immersive and embodied applications. The challenges lie in the lack of large-scale and high-quality real-world 3D scans for training generalizable generative models. In this paper, we take an alternative route to create large-scale 3D scenes by synergizing the readily available satellite imagery that supplies realistic coarse geometry and the open-domain diffusion model for creating high-quality close-up appearances. We propose **Skyfall-GS**, the first large-scale 3D-scene creation framework without costly 3D annotations, also featuring real-time, immersive 3D exploration. We tailor a curriculum-driven iterative refinement strategy to progressively enhance geometric completeness and photorealistic textures. Extensive experiments demonstrate that Skyfall-GS provides improved cross-view consistent geometry and more realistic textures compared to state-of-the-art approaches.
+---
 
-## Table of Contents
-- [Installation](#installation)
-- [Dataset](#dataset)
-- [Running on Custom Datasets](#running-on-custom-datasets)
-- [Training](#training)
-  - [Stage 1: Reconstruction](#stage-1-reconstruction)
-  - [Stage 2: Synthesis with Iterative Dataset Update (IDU)](#stage-2-synthesis-with-iterative-dataset-update-idu)
-- [Automated Training Scripts](#automated-training-scripts)
-- [Fused PLY for Visualization](#fused-ply-for-visualization)
-- [Evaluation](#evaluation)
-- [Rendering and Visualization](#rendering-and-visualization)
-- [Online Viewer](#online-viewer)
-- [Useful Scripts](#useful-scripts)
-- [Acknowledgement](#acknowledgement)
-- [Citation](#citation)
-- [License](#license)
+## Repository Structure
 
-## Installation
-
-For the `stage1-dsm` branch, use the complete [installation and run guide](README_STAGE1_DSM.md#1-安装环境), including complete Python dependencies, CUDA compiler checks, the rasterizer header fix, training import checks, and the verified synthetic smoke workflow. The upstream setup below is retained for reference.
-
-1.  **Clone the repository:**
-
-    ```bash
-    git clone --recurse-submodules https://github.com/jayin92/Skyfall-GS.git
-    cd Skyfall-GS
-    ```
-
-2.  **Create and activate a Conda environment:**
-
-    ```bash
-    conda create -y -n skyfall-gs python=3.10
-    conda activate skyfall-gs
-    ```
-
-3.  **Install dependencies:**
-
-    ```bash
-    conda install cuda-toolkit=12.8 cuda-nvcc=12.8 -c nvidia
-
-    pip install -r requirements.txt
-
-    pip install --force-reinstall torch torchvision torchaudio
-
-    pip install submodules/diff-gaussian-rasterization-depth
-    pip install submodules/simple-knn
-    pip install submodules/fused-ssim
-    ```
-
-## Dataset
-
-The datasets required to train the Skyfall-GS model should be placed in the `data/` directory.
-
-### Downloading the Datasets
-
-For per-scene downloads, use `python scripts/download_stage1_data.py --scene JAX_068 --output ./data`. See the [DSM download links, commands and additional required inputs](README_STAGE1_DSM.md#3-准备真实数据与路径).
-
-The JAX and NYC datasets are available for download from Hugging Face or Google Drive.
-
-1.  **Download the zip files:**
-
-    [Download from Hugging Face 🤗](https://huggingface.co/datasets/jayinnn/Skyfall-GS-datasets) *(recommended)*
-
-    [Download from Google Drive](https://drive.google.com/drive/folders/1Uugwpf7n5fj7k4UJRBuKUyrmkYcDRScQ?usp=drive_link)
-
-2.  **Unzip the datasets into the `data/` directory:**
-
-    ```bash
-    unzip datasets_JAX.zip
-    unzip datasets_NYC.zip
-    ```
-
-### Directory Structure
-
-After unzipping, the directory structure inside the `data/` directory should look like this:
-
-```
-data/
-├── datasets_JAX/
-│   ├── JAX_004
-│   ├── JAX_068
-│   └── ...
-└── datasets_NYC/
-    ├── NYC_004
-    ├── NYC_010
-    └── ...
+```text
+Skyfall-GS/
+├── train.py                          # Core 3DGS Stage 1 / Stage 2 IDU & SR trainer
+├── render_video.py                   # Trajectory video renderer (--tone_grid, --kernel_size_override)
+├── eval.py                           # Official P1 video evaluation (PSNR, SSIM, LPIPS, FID-CLIP, CMMD)
+├── scene/
+│   ├── gaussian_model.py             # 3DGS model, MEM_VISIBLE_SUBSET, observation-gated split
+│   ├── obs_gate.py                   # Multi-view visibility gate n_obs(g)
+│   └── tone_grid.py                  # Low-frequency 3D spatial gain/bias ToneGrid & ToneWrappedMLP
+├── gaussian_renderer/                # Diff-Gaussian-Rasterization + visible-subset pre-pass
+├── priors/ & utils/dsm_*.py          # Metric DSM prior loading, geometry loss & checkpoint helpers
+├── refinement/                       # FlowEdit IDU, parent-GS zoom SR, depth warp, Qwen3-VL, DLoRAL
+├── configs/
+│   ├── stage1_dsm.json               # Stage 1 DSM-guided initialization config
+│   └── stage2_gatesplit_example.json # Stage 2 curriculum + observation-gated SR template
+├── scripts/
+│   ├── build_stereo_dsm_prior.py     # Pure-satellite stereo DSM -> 3DGS ENU world NPZ registration
+│   ├── prepare_dsm_prior.py          # Stage 1 coordinate & DSM preflight
+│   ├── start_stage1_dsm.py           # Checked Stage 1 launch entry
+│   ├── train_dsm_flux_dloral.py      # Stage 2 interleaved FlowEdit + 2x Zoom SR controller
+│   ├── precompute_obs_gate.py        # Self-contained parent-depth observation gate precomputer
+│   ├── run_sr_with_obs_gate.sh       # Portable Stage 2 SR wrapper (MEM_VISIBLE_SUBSET + gate_split)
+│   ├── finetune_photometric.py       # Stage 3a photo-supervised SH0 + appearance_mlp calibration
+│   ├── train_tone_grid.py            # Stage 3b self-distilled low-frequency 3D ToneGrid trainer
+│   ├── render_orbit.py               # Orbit & held-out photo renderer (--tone-grid, --kernel-size 1.0)
+│   └── analyze_spot_hole.py          # Hole / spot diagnostic summary with block-bootstrap CIs
+└── tests/                            # Unit tests (DSM migration, geometry, ToneGrid, SR controller)
 ```
 
-## Running on Custom Datasets
+---
 
-We supports training on custom datasets from two sources: COLMAP reconstructions and satellite imagery. For detailed preprocessing instructions, please refer to the [SatelliteSfM repository](https://github.com/jayin92/SatelliteSfM).
+## Quick Start (End-to-End Pipeline)
 
-### Data Format Requirements
+### 1. Environment Setup
 
-Your custom dataset should have the following structure to work with Skyfall-GS:
-
-```
-your_dataset/
-├── images/                    # RGB images
-│   ├── image_001.png
-│   ├── image_002.png
-│   └── ...
-├── masks/                   # Binary masks for valid pixels (optional: if not provided, all non-black pixels are considered valid)
-│   ├── *.npy               # NumPy format (for processing)
-│   ├── *.png               # PNG format (for visualization)
-│   └── ...
-├── transforms_train.json      # Training camera parameters
-├── transforms_test.json       # Testing camera parameters (optional)
-└── points3D.txt              # 3D point cloud
-```
-
-## Training
-
-The training process is divided into two main stages.
-
-### Stage 1: Reconstruction
-
-This stage focuses on reconstructing the initial 3D scene from satellite imagery.
+Install standard Skyfall-GS dependencies and CUDA submodules (`diff-gaussian-rasterization-depth`, `simple-knn`, `fused-ssim`), plus Stage 1 DSM / Stage 2 dependencies:
 
 ```bash
-python train.py \
-    -s ./data/datasets_JAX/JAX_068/ \
-    -m ./outputs/JAX/JAX_068 \
-    --eval \
-    --port 6209 \
-    --kernel_size 0.1 \
-    --resolution 1 \
-    --sh_degree 1 \
-    --appearance_enabled \
-    --lambda_depth 0 \
-    --lambda_opacity 10 \
-    --densify_until_iter 21000 \
-    --densify_grad_threshold 0.0001 \
-    --lambda_pseudo_depth 0.5 \
-    --start_sample_pseudo 1000 \
-    --end_sample_pseudo 21000 \
-    --size_threshold 20 \
-    --scaling_lr 0.001 \
-    --rotation_lr 0.001 \
-    --opacity_reset_interval 3000 \
-    --sample_pseudo_interval 10
+git submodule update --init --recursive
+pip install -r requirements.txt -r requirements-dsm.txt
 ```
 
-### Stage 2: Synthesis with Iterative Dataset Update (IDU)
+See [README_STAGE1_DSM.md](README_STAGE1_DSM.md) for full CUDA compiler and Stage 1 data preparation instructions.
 
-This stage refines the geometry and synthesizes high-quality textures using an iterative dataset update strategy. This stage uses a pretrained model from Stage 1.
+### 2. Stage 1: Pure-Satellite Stereo DSM Registration & Initialization
+
+Register a satellite stereo DSM (e.g., SeasonStereo `all8_lr1px_evidence.tif`) into the 3DGS ENU world frame using only `scene.loc`, tile bounds, and sparse SfM points:
 
 ```bash
-python train.py \
-    -s ./data/datasets_JAX/JAX_068/ \
-    -m ./outputs/JAX_idu/JAX_068 \
-    --start_checkpoint ./outputs/JAX/JAX_068/chkpnt30000.pth \
-    --iterative_datasets_update \
-    --eval \
-    --port 6209 \
-    --kernel_size 0.1 \
-    --resolution 1 \
-    --sh_degree 1 \
-    --appearance_enabled \
-    --lambda_depth 0 \
-    --lambda_opacity 0 \
-    --idu_opacity_reset_interval 5000 \
-    --idu_refine \
-    --idu_num_samples_per_view 2 \
-    --densify_grad_threshold 0.0002 \
-    --idu_num_cams 6 \
-    --idu_use_flow_edit \
-    --idu_render_size 1024 \
-    --idu_flow_edit_n_min 4 \
-    --idu_flow_edit_n_max 10 \
-    --idu_grid_size 3 \
-    --idu_grid_width 512 \
-    --idu_grid_height 512 \
-    --idu_episode_iterations 10000 \
-    --idu_iter_full_train 0 \
-    --idu_opacity_cooling_iterations 500 \
-    --lambda_pseudo_depth 0.5 \
-    --idu_densify_until_iter 9000 \
-    --idu_train_ratio 0.75
+python scripts/build_stereo_dsm_prior.py \
+  --stereo-tif path/to/all8_lr1px_evidence.tif \
+  --scene-loc path/to/scene.loc \
+  --tile-bounds-txt path/to/JAX_068_DSM.txt \
+  --points3d data/JAX_068/sparse/0/points3D.txt \
+  --out outputs/jax068/dsm_stereo_world.npz
 ```
 
-## Automated Training Scripts
+Train Stage 1 DSM-guided initial 3DGS $\mathcal{G}_0$ (see `configs/stage1_dsm.json` and `scripts/start_stage1_dsm.py`).
 
-The `scripts/` directory contains scripts for automated training on different datasets and configurations.
+### 3. Stage 2: Interleaved FlowEdit + $2\times$ Zoom SR with Observation-Gated Split
 
--   `scripts/run_jax.py`: Runs Stage 1 training for the JAX dataset scenes.
--   `scripts/run_jax_idu.py`: Runs Stage 2 (IDU) training for the JAX dataset scenes.
--   `scripts/run_jax_naive.py`: Runs a naive training for the JAX dataset scenes without advanced features.
--   `scripts/run_nyc.py`: Runs Stage 1 training for the NYC dataset scenes.
--   `scripts/run_nyc_idu.py`: Runs Stage 2 (IDU) training for the NYC dataset scenes.
--   `scripts/run_nyc_naive.py`: Runs a naive training for the NYC dataset scenes.
-
-## Fused PLY for Visualization
-
-Do not directly use the raw `.ply` files under the training output directory for online visualization.
-After training, you should fuse the model first, then visualize the fused file.
-
-Pre-built fused PLY files for all scenes are also available for direct download from Hugging Face:
-
-[Download fused PLY from Hugging Face 🤗](https://huggingface.co/jayinnn/Skyfall-GS-ply)
-
-1.  **Generate a fused PLY file from a trained model:**
-
-    ```bash
-    python create_fused_ply.py \
-        -m ./outputs/JAX_idu/JAX_068 \
-        --output_ply ./fused/JAX_068_fused.ply \
-        --iteration 80000 \
-        --load_from_checkpoints
-    ```
-
-2.  **Use the fused PLY (`*_fused.ply`) for visualization/rendering tools that expect a standalone PLY.**
-
-## Evaluation
-
-The `eval.py` script is used for evaluating the performance of a trained model. It computes various metrics by comparing the rendered images with ground truth images.
-
-### Downloading Evaluation Data
-
-The evaluation data, which includes the ground truth videos and the rendered videos from other methods, can be downloaded from Hugging Face or Google Drive.
-
-[Download from Hugging Face 🤗](https://huggingface.co/datasets/jayinnn/Skyfall-GS-eval) *(recommended)*
-
-[Download from Google Drive](https://drive.google.com/drive/folders/1hSFe9yGOwJCLBK7ZLHB-49_x73Ebk_VV?usp=drive_link)
-
-After downloading, unzip the file and place the `results_eval` directory in the root of the project.
-
-### Usage
+Configure your scene paths based on `configs/stage2_gatesplit_example.json` (using `"python": "scripts/run_sr_with_obs_gate.sh"`, which enables `MEM_VISIBLE_SUBSET=1`, precomputes `gate_full.pt` via `scripts/precompute_obs_gate.py`, and activates observation-gated screen splitting with $K=12$ and $\sigma_{\mathrm{scr}} \ge 8\text{ px}$ during SR1/SR2), then run:
 
 ```bash
-python eval.py \
-    --data_dir results_eval/data_eval_JAX \
-    --temp_dir temp_frames_JAX \
-    --methods mip-splatting sat-nerf eogs corgs ours_stage1 ours_stage2 \
-    --output_file metrics_results_JAX.csv \
-    --frame_rate 30 \
-    --resolution 1024 \
-    --batch_size 64 
-
-python eval.py \
-    --data_dir results_eval/data_eval_NYC \
-    --temp_dir temp_frames_NYC \
-    --methods citydreamer gaussiancity corgs ours_stage1 ours_stage2 \
-    --output_file metrics_results_NYC.csv \
-    --frame_rate 24 \
-    --no_resize \
-    --batch_size 64
+python scripts/train_dsm_flux_dloral.py --config path/to/config_high.json
+python scripts/train_dsm_flux_dloral.py --config path/to/config_low.json
+python scripts/train_dsm_flux_dloral.py --config path/to/config_sr2.json
 ```
 
-The script calculates the following metrics:
-- **PSNR**: Peak Signal-to-Noise Ratio
-- **SSIM**: Structural Similarity Index
-- **LPIPS**: Learned Perceptual Image Patch Similarity
-- **CLIP-FID**: FID score calculated using CLIP features
-- **CMMD**: CLIP Maximum Mean Discrepancy
-
-## Rendering and Visualization
-
-The `render_video.py` script can be used to render a video from a trained model using a specified camera path.
+### 4. Stage 3a: Photometric Calibration (`SH0 + appearance_mlp`)
 
 ```bash
-python render_video.py \
-    -m <path_to_model_directory> \
-    --camera_path <path_to_camera.json> \
-    --load_from_checkpoints \
-    --iteration <checkpoint_iteration> \
-    --save_images \
-    --depth
+python scripts/finetune_photometric.py \
+  --ckpt outputs/jax068/sr2_training/sr2_train/chkpnt148880.pth \
+  --source-path data/JAX_068 \
+  --sup-json outputs/jax068/sr2_training/sr2/supervision.json \
+  --variant B --lambda-hf 1.0 --steps 2000 \
+  --out-dir outputs/jax068/photometric_B_lam1
 ```
 
--   `-m`: Path to the model directory.
--   `--camera_path`: Path to the camera trajectory JSON file.
--   `--load_from_checkpoints`: Load the model from a checkpoint.
--   `--iteration`: The checkpoint iteration to use.
--   `--save_images`: Save individual frames of the video.
--   `--depth`: Render depth maps instead of RGB images.
+### 5. Stage 3b: Low-Frequency 3D Tone Grid Self-Distillation
 
-You can also render a video from a `.ply` file using `render_video_from_ply.py`:
+> **Note**: `ToneGrid` operates on the full point cloud; keep `MEM_VISIBLE_SUBSET` unset or `0`.
+
 ```bash
-python render_video_from_ply.py \
-    --ply_path <path_to_ply_file> \
-    --camera_path <path_to_camera.json>
+unset MEM_VISIBLE_SUBSET
+python scripts/train_tone_grid.py \
+  --ckpt outputs/jax068/photometric_B_lam1/chkpnt150880.pth \
+  --source-path data/JAX_068 \
+  --sup-json outputs/jax068/sr2_training/sr2/supervision.json \
+  --voxel-m 2.0 --steps 3000 --lr 0.005 \
+  --lambda-tone 1.0 --lambda-hf 1.0 --lambda-tv 0.1 --kernel-size 0.1 \
+  --out-dir outputs/jax068/tone_grid_2m
 ```
 
-For models trained with Skyfall-GS, use a fused PLY generated by `create_fused_ply.py` (not the raw training-output `.ply` files).
+### 6. Rendering with 3D Tone Grid + 2D EWA Anti-Aliasing (`kernel_size=1.0`)
 
-## Online Viewer
-
-Use the fused PLY generated in [Fused PLY for Visualization](#fused-ply-for-visualization) for online viewing.
-
-### Option 1: Mip-Splatting Viewer
-
-Use the [online viewer](https://niujinshuchong.github.io/mip-splatting-demo).
-
-For optimal viewing, use the following settings:
--   **Up vector:** `0,0,1`
--   **SH degree:** `1`
--   **Camera origin:** `0,0,200`
-
-### Option 2: SuperSplat (Alternative)
-
-You can also use [SuperSplat Editor](https://superspl.at/editor), an open-source web-based Gaussian splat editor/viewer from PlayCanvas.
-
-Recommended workflow:
-1.  Generate `*_fused.ply` first (see [Fused PLY for Visualization](#fused-ply-for-visualization)).
-2.  Open `https://superspl.at/editor`.
-3.  Import the fused PLY by drag-and-drop or via `File` > `Import`.
-4.  (Optional) Publish with `File` > `Publish`, or export a standalone viewer app from `File` > `Export`.
-
-References:
--   SuperSplat repo: https://github.com/playcanvas/supersplat
--   Import/Export docs: https://developer.playcanvas.com/user-manual/gaussian-splatting/editing/supersplat/import-export/
-
-## Useful Scripts
-
-This project includes several other useful scripts:
-
--   `align_ges.py`: Find optimal target altitude by comparing with ground truth.
--   `convert.py`: A COLMAP converter script.
--   `dsmr.py`: Functions for DSM registration.
--   `evaluate_gs_geometry.py`: Evaluate geometry accuracy for a single scene.
--   `gen_render_path.py`: Generate a camera path for an orbit view around a target point.
--   `render_videos.py`: A script for batch rendering of videos from multiple models and camera paths.
--   `sat_utils.py`: Utility functions for handling satellite images and georeferenced data.
--   `scripts/merge_images.py`: Merge two frames into one.
-
-## Acknowledgement
-
-This codebase is built upon the following open-source projects:
--   [Mip-Splatting](https://github.com/autonomousvision/mip-splatting)
--   [WildGuassians](https://github.com/jkulhanek/wild-gaussians)
--   [FlowEdit](https://github.com/fallenshock/FlowEdit)
--   [MoGe](https://github.com/microsoft/MoGe)
--   [SatelliteSfM](https://github.com/Kai-46/SatelliteSfM)
-
-We thank the authors for their contributions.
-
-This research was funded by the National Science and Technology Council, Taiwan, under Grants NSTC 112-2222-E-A49-004-MY2 and 113-2628-EA49-023-. The authors are grateful to Google, NVIDIA, and MediaTek Inc. for their generous donations. Yu-Lun Liu acknowledges the Yushan Young Fellow Program by the MOE in Taiwan.
-
-## Citation
-
-If you find this work useful, please consider citing:
-
-```bibtex
-@article{lee2025SkyfallGS,
-  title = {{Skyfall-GS}: Synthesizing Immersive {3D} Urban Scenes from Satellite Imagery},
-  author = {Jie-Ying Lee and Yi-Ruei Liu and Shr-Ruei Tsai and Wei-Cheng Chang and Chung-Ho Wu and Jiewen Chan and Zhenjun Zhao and Chieh Hubert Lin and Yu-Lun Liu},
-  journal = {arXiv preprint},
-  year = {2025},
-  eprint = {2510.15869},
-  archivePrefix = {arXiv}
-}
+```bash
+unset MEM_VISIBLE_SUBSET
+python scripts/render_orbit.py \
+  --ckpt outputs/jax068/photometric_B_lam1/chkpnt150880.pth \
+  --source-path data/JAX_068 \
+  --camera-path camera_paths/JAX/068/r328_e17_fov20.json \
+  --tone-grid outputs/jax068/tone_grid_2m/tone_grid.pt \
+  --kernel-size 1.0 --indices all300 --save-photos \
+  --out-dir outputs/jax068/render_gA_k100
 ```
 
-## License
+Or via `render_video.py`:
 
-This project is licensed under the terms of the [Apache 2 License](LICENSE).
+```bash
+python render_video.py -m outputs/jax068/photometric_B_lam1 -s data/JAX_068 \
+  --iteration 150880 --load_from_checkpoints \
+  --camera_path camera_paths/JAX/068/r328_e17_fov20.json \
+  --tone_grid outputs/jax068/tone_grid_2m/tone_grid.pt \
+  --kernel_size_override 1.0 --save_images
+```
 
+---
 
-## Stage 1 with a DSM prior
+## JAX_068 Benchmark Results (Official P1 Video Protocol, CRF18 MP4)
 
-Stage 1 supports DSM mixed initialization and an optional surface constraint.
-Supplying `--dsm_prior PATH` enables the mixed initializer and the surface loss
-by default (C); add `--no_dsm_surface` for initialization only (B). Without a
-prior, the SfM path is retained. See [configuration, coordinate validation, tests
-and portable A/B/C commands](docs/stage1_dsm_usage.md).
+| Method | PSNR ↑ | SSIM ↑ | LPIPS ↓ | FID-CLIP ↓ | CMMD ↓ |
+|---|---:|---:|---:|---:|---:|
+| Skyfall-GS (Paper Table 8) | 11.79 | 0.2931 | 0.821 | 28.35 | 2.845 |
+| Skyfall-GS (`official_repro_crf18`) | 11.9618 | **0.29849** | 0.81680 | 36.7782 | 3.3739 |
+| Ours base (`color_B_lam1`, no grid, `k=0.1`) | 11.8453 | 0.27895 | 0.66687 | 21.1848 | 2.0354 |
+| Ours `+AA` (`k=1.0`, no grid) | 11.8967 | 0.28578 | 0.71193 | 22.3382 | **1.7933** |
+| Ours `+grid` (`2m` ToneGrid, `k=0.1`) | 12.2643 | 0.28182 | **0.66255** | **18.7098** | 2.1995 |
+| **Ours `+grid+AA` (`gA_k100`, `2m` ToneGrid + `k=1.0`)** | **12.3206** | 0.28935 | 0.70831 | 19.5084 | 2.0241 |
+
+---
+
+## Acknowledgements
+
+Built upon [Skyfall-GS](https://github.com/jayin92/Skyfall-GS), [3D Gaussian Splatting](https://github.com/graphdeco-inria/gaussian-splatting), [Mip-Splatting](https://github.com/autonomousvision/mip-splatting), [MoGe](https://github.com/microsoft/MoGe), [FlowEdit](https://github.com/fallenshock/FlowEdit), and [DLoRAL](https://github.com/yjsunnn/DLoRAL).

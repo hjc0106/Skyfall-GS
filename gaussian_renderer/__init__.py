@@ -13,16 +13,67 @@ import torch
 import math
 from diff_gauss import GaussianRasterizationSettings, GaussianRasterizer
 # from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
-from scene.gaussian_model import GaussianModel
+from scene.gaussian_model import GaussianModel, mem_visible_subset_enabled
 from utils.sh_utils import eval_sh
+
+
+def _subset_view(pc, idx):
+    """Lightweight GaussianModel view holding only the Gaussians `idx` (differentiable gathers of the parameters).
+
+    Only the attributes that render() touches are populated. Every property used by render()
+    (opacity / scaling with 3D filter, rotation, features) is elementwise per Gaussian, so values
+    are identical to the full model restricted to idx.
+    """
+    g = object.__new__(GaussianModel)
+    g.setup_functions()
+    g.active_sh_degree = pc.active_sh_degree
+    g.max_sh_degree = pc.max_sh_degree
+    g._xyz = pc._xyz.index_select(0, idx)
+    g._features_dc = pc._features_dc.index_select(0, idx)
+    g._features_rest = pc._features_rest.index_select(0, idx)
+    g._scaling = pc._scaling.index_select(0, idx)
+    g._rotation = pc._rotation.index_select(0, idx)
+    g._opacity = pc._opacity.index_select(0, idx)
+    g.filter_3D = pc.filter_3D.index_select(0, idx)
+    g.appearance_enabled = pc.appearance_enabled
+    g.appearance_embeddings = pc.appearance_embeddings
+    g.appearance_mlp = pc.appearance_mlp
+    g._embeddings = pc._embeddings.index_select(0, idx) if pc.appearance_enabled else None
+    return g
+
+
+@torch.no_grad()
+def _visible_index(pc, raster_settings):
+    """Exact set of Gaussians with radii > 0 for this camera, from a no-grad pass through the same rasterizer
+    (colours are zero: radii do not depend on them). Returns a sorted int64 index (never empty)."""
+    n = pc._xyz.shape[0]
+    out = GaussianRasterizer(raster_settings=raster_settings)(
+        means3D=pc.get_xyz.detach(),
+        means2D=torch.zeros((n, 3), dtype=pc.get_xyz.dtype, device="cuda"),
+        shs=None,
+        colors_precomp=torch.zeros((n, 3), dtype=torch.float32, device="cuda"),
+        opacities=pc.get_opacity_with_3D_filter.float(),
+        scales=pc.get_scaling_with_3D_filter.float(),
+        rotations=pc.get_rotation,
+        cov3Ds_precomp=None)
+    idx = (out[4] > 0).nonzero().squeeze(1)
+    del out
+    if idx.numel() == 0:  # nothing visible: render a single (invisible) Gaussian so that no kernel sees an empty input
+        idx = torch.zeros(1, dtype=torch.long, device="cuda")
+    return idx
+
 
 def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, kernel_size: float, scaling_modifier = 1.0, override_color = None, subpixel_offset=None, testing=False, appearance_embedding=None):
     """
     Render the scene. 
     
     Background tensor (bg_color) must be on GPU!
+
+    MEM_VISIBLE_SUBSET=1: a no-grad visibility pre-pass selects the Gaussians with radii > 0 and the appearance MLP,
+    the 3D-filter opacity/scale computation and the real render only run on that subset. Outputs keep their original
+    shapes: `viewspace_points` is the full [N,3] tensor (gradients scatter back), `radii` / `visibility_filter` are [N].
     """
- 
+    pc_full = pc
     # Create zero tensor. We will use it to make pytorch return gradients of the 2D (screen-space) means
     screenspace_points = torch.zeros_like(pc.get_xyz, dtype=pc.get_xyz.dtype, requires_grad=True, device="cuda") + 0
     try:
@@ -56,8 +107,16 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
 
     rasterizer = GaussianRasterizer(raster_settings=raster_settings)
 
+    subset_idx = None
+    if (mem_visible_subset_enabled() and not pipe.compute_cov3D_python and pc_full.get_xyz.shape[0] > 0
+            and (override_color is None or (torch.is_tensor(override_color) and override_color.shape[0] == pc_full.get_xyz.shape[0]))):
+        subset_idx = _visible_index(pc_full, raster_settings)
+        pc = _subset_view(pc_full, subset_idx)
+        if override_color is not None:
+            override_color = override_color.index_select(0, subset_idx)
+
     means3D = pc.get_xyz
-    means2D = screenspace_points
+    means2D = screenspace_points if subset_idx is None else screenspace_points.index_select(0, subset_idx)
     opacity = pc.get_opacity_with_3D_filter
 
     # If precomputed 3d covariance is provided, use it. If not, then it will be computed from
@@ -103,7 +162,10 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
                     # print(f"Using embedding from uid {uid}")
                     embedding = pc.appearance_embeddings[uid]
     if pc.appearance_enabled and embedding is not None:
-        embedding_expanded = embedding[None].repeat(len(means2D), 1)
+        if subset_idx is None:
+            embedding_expanded = embedding[None].repeat(len(means2D), 1)
+        else:  # broadcast view: the chunked MLP never needs a materialised [M,dim] copy
+            embedding_expanded = embedding[None].expand(len(means2D), -1)
 
         assert pc.appearance_mlp is not None
         assert pc._embeddings is not None
@@ -154,6 +216,10 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
     #         "viewspace_points": screenspace_points,
     #         "visibility_filter" : radii > 0,
     #         "radii": radii}
+    if subset_idx is not None:
+        radii_sub = radii
+        radii = torch.zeros(pc_full.get_xyz.shape[0], dtype=radii_sub.dtype, device=radii_sub.device)
+        radii[subset_idx] = radii_sub
     return {"render": rendered_image,
             "render_depth": rendered_depth,
             "render_norm": rendered_norm,

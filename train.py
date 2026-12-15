@@ -11,6 +11,8 @@
 
 import os
 import numpy as np
+import copy
+import json
 import torch
 import random
 import matplotlib.pyplot as plt
@@ -20,13 +22,15 @@ from utils.loss_utils import l1_loss, ssim
 from torchmetrics.functional.regression import pearson_corrcoef
 from gaussian_renderer import render, network_gui
 import sys
+_MEMLOG = {}
 from scene import Scene, GaussianModel
 from utils.general_utils import safe_state
 import uuid
 from tqdm import tqdm
 from utils.image_utils import psnr
 from argparse import ArgumentParser, Namespace
-from arguments import ModelParams, PipelineParams, OptimizationParams, IDUParams
+from arguments import (ModelParams, PipelineParams, OptimizationParams, IDUParams,
+                       DSM_GEOMETRY_OPTIONS, validate_dsm_geometry_options)
 
 from utils.camera_utils import gen_idu_orbit_camera, cameraList_from_camInfos
 from scene.dataset_readers import CameraInfo
@@ -55,7 +59,120 @@ except ImportError:
     TENSORBOARD_FOUND = False
 
 from utils.dsm_prior import try_load_dsm_prior, add_dsm_losses
-from utils.dsm_checkpoint import capture_stage1, restore_configuration, restore_aux
+from utils.dsm_checkpoint import capture_stage1, restore_configuration, restore_aux, file_hash
+from refinement.flowedit_stage2 import load_flowedit_views_manifest
+from refinement.hybrid_depth import masked_pearson_depth_loss
+from refinement.native_sr import NativeSRCoverage, load_native_sr_supervision
+
+
+def restore_stage2_model_configuration(model_params, dataset, *, require_dsm=False):
+    """Restore model architecture/rendering, never the Stage 1 loss schedule."""
+    if isinstance(model_params, dict):
+        if model_params.get("stage1_dsm_version") != 1:
+            raise ValueError("Unsupported DSM checkpoint version")
+        saved = model_params["dataset"]
+        for name in ("sh_degree", "appearance_enabled", "appearance_n_fourier_freqs",
+                     "appearance_embedding_dim", "kernel_size", "white_background"):
+            setattr(dataset, name, saved[name])
+        if require_dsm or getattr(dataset, "dsm_prior", ""):
+            prior = getattr(dataset, "dsm_prior", "") or saved.get("dsm_prior", "")
+            if not prior:
+                raise ValueError("DSM geometry requires a checkpoint prior or --dsm_prior")
+            if file_hash(prior) != model_params.get("prior_sha256"):
+                raise ValueError("Stage 2 DSM prior content differs from checkpoint")
+            for name, value in saved.items():
+                if name.startswith("dsm_") and name != "dsm_prior":
+                    setattr(dataset, name, value)
+            dataset.dsm_prior = prior
+
+
+def checkpoint_scene_dataset(dataset):
+    """Read native cameras/SfM without rebuilding DSM seeds that will be replaced."""
+    scene_dataset = copy.copy(dataset)
+    scene_dataset.dsm_init = False
+    scene_dataset.dsm_prior = ""
+    return scene_dataset
+
+
+def create_dsm_geometry_supervisor(dataset, opt, prior=None, *, stage2=False):
+    validate_dsm_geometry_options(opt)
+    if not opt.dsm_geometry:
+        return None
+    if not getattr(dataset, "dsm_prior", ""):
+        raise ValueError("--dsm_geometry requires a registered --dsm_prior")
+    from utils.dsm_geometry import DsmGeometrySupervisor
+    if prior is None:
+        prior = try_load_dsm_prior(dataset)
+    cache_dir = opt.dsm_depth_cache or os.path.join(dataset.model_path, "dsm_geometry_targets")
+    return DsmGeometrySupervisor(prior, dataset.dsm_prior, opt, cache_dir, stage2=stage2)
+
+def restore_stage1_configuration(model_params, dataset, opt, flags=None):
+    """Resume the saved schedule, honoring explicit DSM CLI overrides only."""
+    flags = {value.split('=')[0] for value in (sys.argv[1:] if flags is None else flags)}
+    surface_overrides = {}
+    if flags & {'--dsm_surface', '--no_dsm_surface'}:
+        surface_overrides['dsm_surface'] = opt.dsm_surface
+    if '--lambda_dsm_surface' in flags:
+        surface_overrides['lambda_dsm_surface'] = opt.lambda_dsm_surface
+    geometry_overrides = {
+        name: getattr(opt, name) for name in DSM_GEOMETRY_OPTIONS
+        if '--' + name in flags or (name == 'dsm_geometry' and '--no_dsm_geometry' in flags)
+    }
+    resumed = restore_configuration(model_params, dataset, opt, surface_overrides)
+    for name, value in geometry_overrides.items():
+        setattr(opt, name, value)
+    validate_dsm_geometry_options(opt)
+    return resumed
+
+
+
+@torch.no_grad()
+def load_idu_supervision_training_set(dataset, manifest_path, checkpoint_path):
+    """Consume every saved FlowEdit target at its unmodified native camera."""
+    manifest = load_flowedit_views_manifest(
+        manifest_path, expected_checkpoint=checkpoint_path, expected_backend="flowedit",
+    )
+    views = manifest["views"]
+    images = []
+    for view in views:
+        with Image.open(view["image_path"]) as image:
+            images.append(image.convert("RGB"))
+    depth_path = os.path.join(dataset.model_path, "idu", "external", "render_depth")
+    os.makedirs(depth_path, exist_ok=True)
+    moge = MoGeIDU(depth_path, device="cuda:0", fov_x=math.degrees(views[0]["camera"]["fov_x"]))
+    try:
+        depths = moge.run(images)
+    finally:
+        del moge
+        torch.cuda.empty_cache()
+    if len(depths) != len(views):
+        raise RuntimeError("MoGe depth count differs from the complete FlowEdit supervision")
+    infos = []
+    records = []
+    for index, (view, image, depth) in enumerate(zip(views, images, depths)):
+        camera = view["camera"]
+        np.save(os.path.join(depth_path, f"{index:05d}.npy"), depth)
+        infos.append(CameraInfo(
+            uid=1000 + index, R=np.asarray(camera["R"]), T=np.asarray(camera["T"]),
+            FovY=float(camera["fov_y"]), FovX=float(camera["fov_x"]),
+            cx=float(camera["cx"]), cy=float(camera["cy"]),
+            image=image, image_path=view["image_path"], image_name=view["id"],
+            depth=depth, mask=None,
+            width=int(camera["image_width"]), height=int(camera["image_height"]),
+        ))
+        records.append({"sample_id": view["id"], "image_path": view["image_path"],
+                        "camera": camera, "optimizer_updates": 0})
+    native_dataset = copy.copy(dataset)
+    native_dataset.resolution = 1
+    cameras = cameraList_from_camInfos(infos, 1, native_dataset, is_idu=True)
+    for camera, record in zip(cameras, records):
+        camera.sample_id = record["sample_id"]
+    coverage = NativeSRCoverage({
+        "schema_version": 1, "kind": "skyfall_native_teacher_coverage",
+        "teacher_backend": "flowedit", "supervision_manifest": os.path.abspath(manifest_path),
+        "gs_backend": "skyfall_native", "target_count": len(cameras), "targets": records,
+    }, filename="native_teacher_coverage.json")
+    return cameras, coverage
 
 _moge_standalone = None
 
@@ -101,13 +218,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     resumed_new = False
     if checkpoint:
         checkpoint_model, first_iter = torch.load(checkpoint, weights_only=False)
-        flags = {value.split('=')[0] for value in sys.argv[1:]}
-        overrides = {}
-        if flags & {'--dsm_surface', '--no_dsm_surface'}:
-            overrides['dsm_surface'] = opt.dsm_surface
-        if '--lambda_dsm_surface' in flags:
-            overrides['lambda_dsm_surface'] = opt.lambda_dsm_surface
-        resumed_new = restore_configuration(checkpoint_model, dataset, opt, overrides)
+        resumed_new = restore_stage1_configuration(checkpoint_model, dataset, opt)
+    validate_dsm_geometry_options(opt)
     if opt.dsm_surface_sigma <= 0 or opt.dsm_surface_sample <= 0 or opt.lambda_dsm_surface < 0:
         raise ValueError('Invalid DSM surface coefficient, sigma or sample count')
     tb_writer = prepare_output_and_logger(dataset)
@@ -117,8 +229,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         dataset.appearance_n_fourier_freqs,
         dataset.appearance_embedding_dim
     )
-    scene = Scene(dataset, gaussians)
+    scene = Scene(checkpoint_scene_dataset(dataset) if checkpoint else dataset, gaussians, shuffle=False)
     dsm_prior = try_load_dsm_prior(dataset)
+    dsm_geometry = create_dsm_geometry_supervisor(dataset, opt, dsm_prior)
     gaussians.training_setup(opt, num_train_cameras=len(scene.getTrainCameras()))
     if checkpoint:
         print("Restoring model from checkpoint")
@@ -181,6 +294,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     config = {'initialization': 'dsm_mixed' if dsm_prior else 'sfm',
               'surface_requested': opt.dsm_surface, 'surface_effective': effective,
               'surface_lambda': opt.lambda_dsm_surface if effective else 0.0,
+              'geometry_enabled': opt.dsm_geometry,
               'prior_points': int((gaussians.dsm_confidence > 0).sum()),
               'dataset': vars(dataset), 'optimization': vars(opt),
               'evaluation_protocol': 'controlled_same_dsm' if dsm_prior else 'sfm_baseline'}
@@ -255,6 +369,10 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         mask = viewpoint_cam.original_mask.cuda()
         gt_image = mask * viewpoint_cam.original_image.cuda()
         gt_depth = mask * viewpoint_cam.original_depth.cuda()
+        geometry_loss, geometry_logs = (dsm_geometry.losses(
+            render_pkg, gaussians, viewpoint_cam, iteration,
+            image_mask=mask, subpixel_offset=subpixel_offset,
+        ) if dsm_geometry is not None else (None, {}))
 
         image = mask * image
         depth = mask * depth
@@ -326,6 +444,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 depth_loss += depth_loss_pseudo
 
         loss, dsm_logs = add_dsm_losses(loss, gaussians, dsm_prior, opt, iteration)
+        if geometry_loss is not None:
+            loss = loss + geometry_loss
+            dsm_logs.update(geometry_logs)
         if not torch.isfinite(loss):
             raise FloatingPointError(f'Nonfinite loss at step {iteration}: RGB_L1={float(Ll1.detach())}, opacity={opacity_loss}, DSM={dsm_logs}')
         events['finite_loss_steps'] += 1
@@ -338,7 +459,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             events['finite_gradient_steps'] += 1
         if tb_writer:
             for key, value in dsm_logs.items():
-                tb_writer.add_scalar('dsm/' + key, value, iteration)
+                if key not in geometry_logs or iteration % 10 == 0 or iteration in (first_iter, opt.iterations):
+                    tb_writer.add_scalar('dsm/' + key, value, iteration)
 
         iter_end.record()
 
@@ -404,6 +526,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             # Optimizer step
             if iteration < opt.iterations:
                 gaussians.optimizer.step()
+                if dsm_geometry is not None:
+                    dsm_geometry.record_optimizer_step()
                 gaussians.optimizer.zero_grad(set_to_none = True)
 
             if (iteration in checkpoint_iterations):
@@ -421,6 +545,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     json.dump({'iteration': iteration, 'events': events, 'prior_alignment': True,
                                'surface_active_points': int(dsm_logs.get('dsm_active_points', 0)),
                                'resumed': resumed_new}, handle, indent=2)
+            if dsm_geometry is not None and (iteration in checkpoint_iterations or iteration in saving_iterations):
+                dsm_geometry.save_summary(os.path.join(scene.model_path, 'dsm_geometry_summary.json'))
             if getattr(args, 'stop_after_iteration', 0) == iteration:
                 if iteration not in checkpoint_iterations:
                     raise ValueError('stop_after_iteration must be a checkpoint iteration')
@@ -448,16 +574,20 @@ def generate_idu_training_set(
     use_dreamscene: bool=False, use_sd21: bool=True,
     difix3d_guidance: float=0.0, difix3d_timesteps: list=None, difix3d_use_reference: bool=False,
     difix3d_prompt: str="remove degradation",
-    refine=True, idu_no_curriculum=False, idu_random_ap=False
+    refine=True, idu_no_curriculum=False, idu_random_ap=False, flux_model_path=""
 ):
 
+    model_params, first_iter = torch.load(checkpoint_path, weights_only=False)
+    restore_stage2_model_configuration(model_params, dataset)
     gaussians = GaussianModel(dataset.sh_degree, dataset.appearance_enabled, dataset.appearance_n_fourier_freqs, dataset.appearance_embedding_dim)
     print(f"Loading model from checkpoint {checkpoint_path}")
-    (model_params, first_iter) = torch.load(checkpoint_path)
+    os.makedirs(dataset.model_path, exist_ok=True)
     gaussians.load_from_checkpoints(model_params)
-    base_dir = os.path.dirname(checkpoint_path)
-    print(base_dir)
-    scene = Scene(dataset, gaussians, load_iteration=first_iter, shuffle=False, ply_path=base_dir)
+    scene = Scene(
+        checkpoint_scene_dataset(dataset), gaussians, load_iteration=first_iter, shuffle=False,
+        ply_path=os.path.dirname(os.path.abspath(checkpoint_path)),
+    )
+    gaussians.load_from_checkpoints(model_params)
 
     
     # print(gaussians._xyz.shape)
@@ -511,6 +641,8 @@ def generate_idu_training_set(
 
     cam_lists = cameraList_from_camInfos(idu_cam_infos, 1, dataset, is_pseudo_cam=idu_random_ap)
     imgs = render_idu_set(cam_lists, gaussians, pipeline, background, kernel_size, idu_random_ap)
+    del gaussians, scene, model_params
+    torch.cuda.empty_cache()
 
     # render folder, used to store the unprocessed images
     frames_path = os.path.join(dataset.model_path, "idu", f"e{elevation}_r{radius}", "render")
@@ -529,7 +661,8 @@ def generate_idu_training_set(
             refine_pipe = FlowEditRefineIDU(
                 save_path = refine_path,
                 device="cuda:0",
-                model_type=model_type
+                model_type=model_type,
+                **({"model_path": flux_model_path} if flux_model_path else {}),
             )
             final_imgs = refine_pipe.run(
                 imgs,
@@ -599,7 +732,6 @@ def generate_idu_training_set(
     final_cam_lists = cameraList_from_camInfos(final_idu_cam_infos, 1, dataset, is_idu=True, is_pseudo_cam=idu_random_ap)
         
     del moge
-    del gaussians
     torch.cuda.empty_cache()
 
     return final_cam_lists
@@ -656,13 +788,32 @@ def generate_pseudo_cams(
 
     return final_cam_lists
 
+def _hp_residual_loss(image, gt, sigma=2.0):
+    """Mean |HP(render) - HP(teacher)|, HP = x - GaussianBlur(x, sigma); used only for DENS_HP_FRAC statistics."""
+    r = max(1, int(math.ceil(3 * sigma)))
+    xs = torch.arange(-r, r + 1, device=image.device, dtype=image.dtype)
+    k = torch.exp(-xs ** 2 / (2 * sigma ** 2)); k = k / k.sum()
+    c = image.shape[0]
+    kx = k.view(1, 1, 1, -1).repeat(c, 1, 1, 1); ky = k.view(1, 1, -1, 1).repeat(c, 1, 1, 1)
+
+    def blur(x):
+        x = torch.nn.functional.pad(x[None], (r, r, 0, 0), mode="reflect")
+        x = torch.nn.functional.conv2d(x, kx, groups=c)
+        x = torch.nn.functional.pad(x, (0, 0, r, r), mode="reflect")
+        return torch.nn.functional.conv2d(x, ky, groups=c)[0]
+
+    return ((image - blur(image)) - (gt - blur(gt))).abs().mean()
+
+
 def training_idu_episode(
         dataset, opt, pipe, 
         checkpoint_path,
         targets, elevation, radius, fov,
-        idu_num_cams, idu_num_samples_per_view
+        idu_num_cams, idu_num_samples_per_view,
+        supervision_cameras=None, target_coverage=None,
     ):
     # NOTE: generate pose -> render frame -> refined using DiffusionSat -> use MoGe to predict monocular depth
+    validate_dsm_geometry_options(opt)
     if opt.use_lpips_loss:
         lpips_loss_fn = lpips.LPIPS(net=opt.lpips_net)
         for param in lpips_loss_fn.parameters():
@@ -670,36 +821,31 @@ def training_idu_episode(
         lpips_loss_fn.cuda()
         print("Initialized LPIPS loss")
     # Generate IDU training set
-    if not opt.idu_no_curriculum:
-        assert isinstance(elevation, float) and isinstance(radius, float)
+    if supervision_cameras is not None:
+        idu_cam_list = supervision_cameras
     else:
-        assert isinstance(elevation, list) and isinstance(radius, list), "Elevation and radius should be list when no_curriculum is True"
-    
-    # Validate refinement method selection
-    if opt.idu_use_flow_edit and opt.idu_use_difix3d:
-        raise ValueError("Cannot use both FlowEdit and Difix3D simultaneously. Please choose one refinement method.")
-    
-    if opt.idu_refine and not opt.idu_use_flow_edit and not opt.idu_use_difix3d and not opt.idu_use_dreamscene:
-        print("Warning: Refinement is enabled but no refinement method is selected. Defaulting to FlowEdit.")
-        opt.idu_use_flow_edit = True
-
-    idu_cam_list = generate_idu_training_set(
-        dataset,
-        checkpoint_path,
-        pipe,
-        targets, elevation, radius, idu_num_cams, idu_num_samples_per_view, height=opt.idu_render_size, width=opt.idu_render_size, fov_x=fov, # GES: fov_x = 20.0, satellite: 60.0
-        num_steps=opt.idu_ddim_step, strength=opt.idu_ddim_strength,
-        guidance_scale=opt.idu_ddim_guidance_scale, eta=opt.idu_ddim_eta,
-        use_flow_edit=opt.idu_use_flow_edit, flow_edit_n_min=opt.idu_flow_edit_n_min, flow_edit_n_max=opt.idu_flow_edit_n_max, flow_edit_n_max_end=opt.idu_flow_edit_n_max_end, flow_edit_n_avg=opt.idu_flow_edit_n_avg,
-        model_type=opt.idu_model_type,
-        use_difix3d=opt.idu_use_difix3d, difix3d_model=opt.idu_difix3d_model, difix3d_steps=opt.idu_difix3d_steps,
-        difix3d_guidance=opt.idu_difix3d_guidance, difix3d_timesteps=opt.idu_difix3d_timesteps, 
-        difix3d_use_reference=opt.idu_difix3d_use_reference, difix3d_prompt=opt.idu_difix3d_prompt,
-        use_dreamscene=opt.idu_use_dreamscene, use_sd21=opt.idu_use_sd21,
-        refine=opt.idu_refine, idu_no_curriculum=opt.idu_no_curriculum, idu_random_ap=opt.idu_random_ap
-    )
+        if not opt.idu_no_curriculum:
+            assert isinstance(elevation, float) and isinstance(radius, float)
+        else:
+            assert isinstance(elevation, list) and isinstance(radius, list)
+        idu_cam_list = generate_idu_training_set(
+            dataset, checkpoint_path, pipe,
+            targets, elevation, radius, idu_num_cams, idu_num_samples_per_view,
+            height=opt.idu_render_size, width=opt.idu_render_size, fov_x=fov,
+            num_steps=opt.idu_ddim_step, strength=opt.idu_ddim_strength,
+            guidance_scale=opt.idu_ddim_guidance_scale, eta=opt.idu_ddim_eta,
+            use_flow_edit=True, flow_edit_n_min=opt.idu_flow_edit_n_min,
+            flow_edit_n_max=opt.idu_flow_edit_n_max,
+            flow_edit_n_max_end=opt.idu_flow_edit_n_max_end,
+            flow_edit_n_avg=opt.idu_flow_edit_n_avg, model_type=opt.idu_model_type,
+            refine=opt.idu_refine, idu_no_curriculum=opt.idu_no_curriculum,
+            idu_random_ap=opt.idu_random_ap,
+            flux_model_path=opt.flux_model_path,
+        )
 
     # load Gaussians and scene
+    model_params, checkpoint_iteration = torch.load(checkpoint_path, weights_only=False)
+    restore_stage2_model_configuration(model_params, dataset, require_dsm=opt.dsm_geometry)
     tb_writer = prepare_output_and_logger(dataset)
     gaussians = GaussianModel(
         dataset.sh_degree,
@@ -707,7 +853,7 @@ def training_idu_episode(
         dataset.appearance_n_fourier_freqs,
         dataset.appearance_embedding_dim
     )
-    scene = Scene(dataset, gaussians)
+    scene = Scene(checkpoint_scene_dataset(dataset), gaussians, shuffle=False)
     # set IDU cameras
     scene.train_idu_cameras[1.0] = idu_cam_list
     gaussians.training_setup(
@@ -719,15 +865,21 @@ def training_idu_episode(
     if checkpoint_path:
         print(f"Restoring model from checkpoint {checkpoint_path}")
         # original implementation
-        (model_params, first_iter) = torch.load(checkpoint_path)
+        first_iter = checkpoint_iteration
         gaussians.restore(model_params, opt, iterative_datasets_update=True)
+        checkpoint_metadata = {
+            key: model_params[key] for key in
+            ("dataset", "prior_sha256", "source_hashes", "coordinates")
+        } if isinstance(model_params, dict) else None
+        del model_params
         print("Restored model from checkpoint at iteration {}".format(first_iter))
-        opt.iterations = first_iter + opt.idu_episode_iterations  # TODO: make this a parameter
+        opt.iterations = first_iter + opt.idu_episode_iterations
         idu_densify_until_iter = first_iter + opt.idu_densify_until_iter
         assert idu_densify_until_iter < opt.iterations
         print(f"Set iterations to {opt.iterations}, densify until {idu_densify_until_iter}")
     else:
         raise ValueError("Checkpoint is required for iterative datasets update")
+    dsm_geometry = create_dsm_geometry_supervisor(dataset, opt, stage2=True)
 
     bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
     background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
@@ -757,11 +909,15 @@ def training_idu_episode(
     ema_depth_loss_for_log = 0.0
     ema_opacity_loss_for_log = 0.0
     progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
+    episode_first_iteration = first_iter
     first_iter += 1
     testing_iterations = [iter for iter in range(first_iter, opt.iterations + 2, opt.idu_testing_interval)][1:] # skip first iter
     if opt.iterations not in testing_iterations:
         testing_iterations.append(opt.iterations)
     checkpoint_iterations = [opt.iterations]
+    _ft_extra = os.environ.get("FT_EXTRA_CHECKPOINTS")  # diagnostic patch (teacher_consistency_diag_20261111)
+    if _ft_extra:
+        checkpoint_iterations += [episode_first_iteration + int(x) for x in _ft_extra.split(",")]
 
 
     checkpoint_path = None
@@ -836,11 +992,16 @@ def training_idu_episode(
             # If running iterative datasets update, render image using mean of training embedding
         )
         image, depth, viewspace_point_tensor, visibility_filter, radii = render_pkg["render"], render_pkg["render_depth"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"]
+        main_render_pkg = render_pkg  # anchor backend densification statistics need the main view's package
 
         # Loss
         mask = viewpoint_cam.original_mask.cuda()
         gt_image = mask * viewpoint_cam.original_image.cuda()
         gt_depth = mask * viewpoint_cam.original_depth.cuda()
+        geometry_loss, geometry_logs = (dsm_geometry.losses(
+            render_pkg, gaussians, viewpoint_cam, iteration,
+            image_mask=mask, subpixel_offset=subpixel_offset,
+        ) if dsm_geometry is not None else (None, {}))
 
         image = mask * image
         depth = mask * depth
@@ -863,21 +1024,22 @@ def training_idu_episode(
 
         depth_loss = 0.0
         if lambda_depth > 0:
-            gt_depth = gt_depth.reshape(-1, 1)
-            depth = depth.reshape(-1, 1)
-            nan_inf_mask = torch.isnan(depth) | torch.isinf(depth) | torch.isnan(gt_depth) | torch.isinf(gt_depth)
-            depth = depth[~nan_inf_mask]
-            gt_depth = gt_depth[~nan_inf_mask]
-            depth_loss += depth_loss_func(gt_depth, depth)
-            if torch.isnan(depth_loss).sum() == 0:
-                if loss:
-                    loss += lambda_depth * depth_loss
-                else:
-                    loss = lambda_depth * depth_loss
+            if opt.depth_loss_mode == "finite_positive":
+                depth_loss, _ = masked_pearson_depth_loss(
+                    gt_depth, depth, context=f"teacher {viewpoint_cam.image_name} step {iteration}",
+                )
+                loss = lambda_depth * depth_loss if loss is None else loss + lambda_depth * depth_loss
             else:
-                depth_loss = 0.0
-
-            # loss += lambda_depth * depth_loss
+                gt_depth = gt_depth.reshape(-1, 1)
+                depth = depth.reshape(-1, 1)
+                nan_inf_mask = torch.isnan(depth) | torch.isinf(depth) | torch.isnan(gt_depth) | torch.isinf(gt_depth)
+                depth = depth[~nan_inf_mask]
+                gt_depth = gt_depth[~nan_inf_mask]
+                depth_loss += depth_loss_func(gt_depth, depth)
+                if torch.isnan(depth_loss).sum() == 0:
+                    loss = lambda_depth * depth_loss if loss is None else loss + lambda_depth * depth_loss
+                else:
+                    depth_loss = 0.0
         if opt.lambda_pseudo_depth > 0 and iteration % opt.sample_pseudo_interval == 0:
             if not pseudo_stack:
                 # sample elevation from 80 to 45
@@ -894,7 +1056,11 @@ def training_idu_episode(
                 pipe, 
                 background, 
                 kernel_size=dataset.kernel_size, 
-                subpixel_offset=subpixel_offset
+                subpixel_offset=(
+                    torch.rand((pseudo_cam.image_height, pseudo_cam.image_width, 2),
+                               dtype=torch.float32, device="cuda") - 0.5
+                    if dataset.ray_jitter else None
+                ),
             )
             render_image, render_depth = render_pkg["render"], render_pkg["render_depth"]
             
@@ -904,12 +1070,17 @@ def training_idu_episode(
 
             gt_depth = gt_depth.reshape(-1, 1)
             render_depth = render_depth.reshape(-1, 1)
-            depth_loss_pseudo = depth_loss_func(gt_depth, render_depth)
-
-            if torch.isnan(depth_loss_pseudo).sum() == 0:
-                loss_scale = 1.0
-                loss += loss_scale * opt.lambda_pseudo_depth * depth_loss_pseudo
+            if opt.depth_loss_mode == "finite_positive":
+                depth_loss_pseudo, _ = masked_pearson_depth_loss(
+                    gt_depth, render_depth, context=f"pseudo {pseudo_cam.image_name} step {iteration}",
+                )
+                loss += opt.lambda_pseudo_depth * depth_loss_pseudo
                 depth_loss += depth_loss_pseudo
+            else:
+                depth_loss_pseudo = depth_loss_func(gt_depth, render_depth)
+                if torch.isnan(depth_loss_pseudo).sum() == 0:
+                    loss += opt.lambda_pseudo_depth * depth_loss_pseudo
+                    depth_loss += depth_loss_pseudo
         
         opacity_loss = 0.0
         if opt.lambda_opacity > 0:
@@ -922,6 +1093,17 @@ def training_idu_episode(
             else:
                 loss = opt.lambda_opacity * opacity_loss
 
+        if geometry_loss is not None:
+            loss = geometry_loss if loss is None else loss + geometry_loss
+        if tb_writer and (iteration % 10 == 0 or iteration in (first_iter, opt.iterations)):
+            for key, value in geometry_logs.items():
+                tb_writer.add_scalar('dsm/' + key, value, iteration)
+
+        _hp_grad = None
+        if (float(os.environ.get("DENS_HP_FRAC", "0") or 0) > 0 and idu_viewpoint
+                and iteration < idu_densify_until_iter):
+            (_hp_grad,) = torch.autograd.grad(_hp_residual_loss(image, gt_image), viewspace_point_tensor,
+                                              retain_graph=True)
         loss.backward()
 
         iter_end.record()
@@ -962,6 +1144,8 @@ def training_idu_episode(
                 # Keep track of max radii in image-space for pruning
                 gaussians.max_radii2D[visibility_filter] = torch.max(gaussians.max_radii2D[visibility_filter], radii[visibility_filter])
                 gaussians.add_densification_stats(viewspace_point_tensor, visibility_filter)
+                if _hp_grad is not None:
+                    gaussians.add_hp_stats(_hp_grad, visibility_filter)
 
                 if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
                     print("densification!")
@@ -984,22 +1168,113 @@ def training_idu_episode(
             # Optimizer step
             if iteration < opt.iterations:
                 gaussians.optimizer.step()
+                if dsm_geometry is not None:
+                    dsm_geometry.record_optimizer_step()
                 gaussians.optimizer.zero_grad(set_to_none = True)
+                if target_coverage is not None:
+                    target_coverage.record_update(viewpoint_cam, synthetic=bool(idu_viewpoint))
+
+            _ml = int(os.environ.get("MEM_LOG_EVERY", "0") or 0)  # logging only (mem_visible_subset_20261120)
+            if _ml and iteration % _ml == 0:
+                import time as _time
+                torch.cuda.synchronize(); _now = _time.time(); _prev = _MEMLOG.get("t")
+                print(f"MEMLOG it={iteration} N={gaussians.get_xyz.shape[0]} {getattr(gaussians, 'last_render_stats', '')} peak_alloc_GiB={torch.cuda.max_memory_allocated() / 2**30:.2f} "
+                      f"peak_reserved_GiB={torch.cuda.max_memory_reserved() / 2**30:.2f} alloc_GiB={torch.cuda.memory_allocated() / 2**30:.2f} "
+                      f"s_per_it={((_now - _prev[0]) / (iteration - _prev[1])) if _prev else float('nan'):.3f} loss_ema={ema_loss_for_log:.6f}", flush=True)
+                _MEMLOG["t"] = (_now, iteration); torch.cuda.reset_peak_memory_stats()
 
             if (iteration in checkpoint_iterations):
+                if target_coverage is not None and not target_coverage.write(
+                    dataset.model_path, start_iteration=episode_first_iteration,
+                    end_iteration=opt.iterations,
+                ):
+                    raise RuntimeError("Not every teacher target received an optimizer update; no checkpoint saved")
                 print("\n[ITER {}] Saving Checkpoint".format(iteration))
                 checkpoint_path = scene.model_path + "/chkpnt" + str(iteration) + ".pth"
-                torch.save((gaussians.capture(), iteration), checkpoint_path)
+                runtime = {
+                    "phase": "stage2", "viewpoint_uids": None, "pseudo_stack": pseudo_stack,
+                    "opacity_cooldown_iter": opacity_cooldown_iter,
+                    "origin_lambda_opacity": origin_lambda_opacity,
+                    "events": {}, "episode_first_iteration": episode_first_iteration,
+                }
+                payload = capture_stage1(gaussians, dataset, opt, runtime)
+                if checkpoint_metadata is not None:
+                    for key in ("prior_sha256", "source_hashes", "coordinates"):
+                        payload[key] = checkpoint_metadata[key]
+                    for key, value in checkpoint_metadata["dataset"].items():
+                        if key.startswith("dsm_") and (key != "dsm_prior" or not payload["dataset"].get(key)):
+                            payload["dataset"][key] = value
+                torch.save((payload, iteration), checkpoint_path)
                 print("\n[ITER {}] Saving Gaussians".format(iteration))
                 scene.save(iteration)
+                if dsm_geometry is not None:
+                    dsm_geometry.save_summary(os.path.join(scene.model_path, 'dsm_geometry_summary.json'))
+                if target_coverage is not None:
+                    target_coverage.write(
+                        dataset.model_path, start_iteration=episode_first_iteration,
+                        end_iteration=opt.iterations, checkpoint=os.path.abspath(checkpoint_path),
+                    )
                 
     return checkpoint_path
 
 def training_idu(dataset, opt, pipe, init_checkpoint_path):
+    validate_dsm_geometry_options(opt)
+    if pipe.rasterizer_backend != "diff_gauss" or opt.native_density_mode != "baseline":
+        raise ValueError("Native training supports only diff_gauss and baseline density")
+    if opt.depth_loss_mode not in ("official", "finite_positive"):
+        raise ValueError("depth_loss_mode must be official or finite_positive")
+    if opt.idu_refine_backend not in ("flowedit", "dloral"):
+        raise ValueError("idu_refine_backend must be flowedit or dloral")
+    if not init_checkpoint_path or not os.path.isfile(init_checkpoint_path):
+        raise ValueError("Stage 2 requires an existing --start_checkpoint")
+    if opt.idu_episode_iterations < 4:
+        raise ValueError("idu_episode_iterations must be at least 4")
+    if not 0 <= opt.idu_densify_until_iter < opt.idu_episode_iterations:
+        raise ValueError("idu_densify_until_iter must be within the episode")
+    if not 0 < opt.idu_train_ratio <= 1 or opt.idu_iter_full_train < 0:
+        raise ValueError("Stage 2 requires positive synthetic sampling and nonnegative photo-only tail")
+    if opt.idu_episode_count < 0:
+        raise ValueError("idu_episode_count must be nonnegative")
+    external = bool(opt.idu_supervision_manifest or opt.idu_sr_supervision)
+    if external and (opt.idu_episode_count != 1 or opt.idu_no_curriculum or opt.idu_random_ap):
+        raise ValueError("Saved native supervision requires one episode, native fixed appearance, and no no-curriculum mode")
+    if opt.idu_refine_backend == "dloral":
+        if (not opt.idu_sr_supervision or not opt.idu_sr_producer_checkpoint
+                or opt.idu_supervision_manifest or opt.lambda_depth != 0 or opt.use_lpips_loss):
+            raise ValueError("DLoRAL requires SR manifest/producer, zero teacher depth and original L1/SSIM")
+    elif opt.idu_sr_supervision or opt.idu_sr_producer_checkpoint:
+        raise ValueError("SR supervision requires --idu_refine_backend dloral")
+    if external:
+        # Saved targets are the RGB teacher, regardless of in-process refinement flags.
+        opt.idu_refine = True
+    model_params, _ = torch.load(init_checkpoint_path, map_location="cpu", weights_only=False)
+    restore_stage2_model_configuration(model_params, dataset, require_dsm=opt.dsm_geometry)
+    del model_params
+    random.seed(opt.idu_seed)
+    np.random.seed(opt.idu_seed)
+    torch.manual_seed(opt.idu_seed)
     start_checkpoint_path = init_checkpoint_path
     opt.opacity_reset_interval = opt.idu_opacity_reset_interval
     opt.idu_testing_interval = opt.idu_episode_iterations // 4
     opt.idu_position_lr_max_steps = opt.idu_episode_iterations
+    if external:
+        if opt.idu_refine_backend == "dloral":
+            cameras, receipt = load_native_sr_supervision(
+                opt.idu_sr_supervision, zoom=opt.idu_sr_zoom,
+                start_checkpoint=init_checkpoint_path,
+                producer_checkpoint=opt.idu_sr_producer_checkpoint,
+            )
+            coverage = NativeSRCoverage(receipt)
+        else:
+            cameras, coverage = load_idu_supervision_training_set(
+                dataset, opt.idu_supervision_manifest, init_checkpoint_path,
+            )
+        return training_idu_episode(
+            dataset, opt, pipe, checkpoint_path=init_checkpoint_path,
+            targets=None, elevation=None, radius=None, fov=None,
+            idu_num_cams=0, idu_num_samples_per_view=0,
+            supervision_cameras=cameras, target_coverage=coverage,
+        )
     # extract idu params
     idu_params: IDUParams = opt.idu_params[opt.datasets_type]
     opt.idu_radius_list = idu_params.radius_list
@@ -1022,7 +1297,10 @@ def training_idu(dataset, opt, pipe, init_checkpoint_path):
     assert len(targets) == opt.idu_grid_size * opt.idu_grid_size
     if not opt.idu_no_curriculum:
         
-        for radius, elevation in zip(opt.idu_radius_list, opt.idu_elevation_list):
+        courses = list(zip(opt.idu_radius_list, opt.idu_elevation_list))
+        if opt.idu_episode_count:
+            courses = courses[:opt.idu_episode_count]
+        for radius, elevation in courses:
             print(f"Training IDU episode with elevation {elevation} and radius {radius}")
             print(f"# of IDU targets: {len(targets)}")
             start_checkpoint_path = training_idu_episode(

@@ -16,6 +16,7 @@ from utils.general_utils import inverse_sigmoid, get_expon_lr_func, build_rotati
 from torch import nn
 from torch import Tensor
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 import os
 from utils.system_utils import mkdir_p
 from functools import reduce
@@ -27,6 +28,35 @@ from utils.graphics_utils import BasicPointCloud
 from utils.general_utils import strip_symmetric, build_scaling_rotation
 
 C0 = 0.28209479177387814
+_APPEARANCE_CHUNK_SIZE = 65536
+_QUANTILE_MAX_NUMEL = 2 ** 24  # torch.quantile refuses larger inputs
+
+
+def mem_visible_subset_enabled():
+    """MEM_VISIBLE_SUBSET=1 enables the GPU-memory reductions (visible-subset render, chunked appearance MLP,
+    size-independent quantile, CPU-resident densification gate). Default off = original behaviour."""
+    return os.environ.get("MEM_VISIBLE_SUBSET", "0") not in ("", "0")
+
+
+def large_quantile(x, q):
+    """torch.quantile(x, q) (linear interpolation, 1-D input, q scalar/0-dim tensor) for any input size.
+
+    Up to 2**24 elements this *is* torch.quantile (bit-identical). Above that torch.quantile raises
+    ("input tensor is too large"); there the two bracketing order statistics are taken with kthvalue and
+    interpolated exactly like torch.quantile (rank = q*(n-1), lerp(below, above, rank-floor(rank))).
+    """
+    x = x.reshape(-1)
+    if x.numel() <= _QUANTILE_MAX_NUMEL:
+        return torch.quantile(x, q)
+    n = x.numel()
+    # rank in float64: float32 cannot resolve integer ranks above 2**24
+    rank = (torch.as_tensor(q, device=x.device).double() * (n - 1)).clamp(0, n - 1)
+    lo = int(rank.floor().item())
+    hi = int(rank.ceil().item())
+    below = torch.kthvalue(x, lo + 1).values
+    above = below if hi == lo else torch.kthvalue(x, hi + 1).values
+    weight = (rank - lo).to(x.dtype)
+    return below.lerp(above, weight)
 
 def _get_fourier_features(xyz: Tensor, num_features=3):
     xyz = torch.from_numpy(xyz).to(dtype=torch.float32)
@@ -61,6 +91,39 @@ class EmbeddingModel(nn.Module):
 
     def forward(self, gembedding, aembedding, color, viewdir=None):
         del viewdir  # Viewdirs interface is kept to be compatible with prev. version
+        num_points = color.shape[0]
+        if not mem_visible_subset_enabled() or num_points <= _APPEARANCE_CHUNK_SIZE:
+            return self._forward_chunk(gembedding, aembedding, color)
+
+        # Checkpoint the complete per-point transform: neither the concatenated
+        # MLP input nor its hidden activations need to survive until backward.
+        needs_grad = torch.is_grad_enabled() and (
+            gembedding.requires_grad
+            or aembedding.requires_grad
+            or color.requires_grad
+            or any(parameter.requires_grad for parameter in self.mlp.parameters())
+        )
+        outputs = []
+        # SplitBackward joins non-overlapping gradients once. Independent
+        # slices would each materialize a full point-count-sized zero gradient.
+        for inputs in zip(
+            gembedding.split(_APPEARANCE_CHUNK_SIZE, dim=0),
+            aembedding.split(_APPEARANCE_CHUNK_SIZE, dim=0),
+            color.split(_APPEARANCE_CHUNK_SIZE, dim=0),
+        ):
+            if needs_grad:
+                output = checkpoint(
+                    self._forward_chunk,
+                    *inputs,
+                    use_reentrant=False,
+                    preserve_rng_state=False,
+                )
+            else:
+                output = self._forward_chunk(*inputs)
+            outputs.append(output)
+        return torch.cat(outputs, dim=0)
+
+    def _forward_chunk(self, gembedding, aembedding, color):
         color = color.view(-1, color.shape[1] * color.shape[2]).clamp_max(1.0)
         input_color = color
         color = color[..., :3]
@@ -95,7 +158,8 @@ class GaussianModel:
                  sh_degree : int, 
                  appearance_enabled : bool,
                  appearance_n_fourier_freqs : int,
-                 appearance_embedding_dim : int):
+                 appearance_embedding_dim : int,
+                 backend=None):
         self.active_sh_degree = 0
         self.max_sh_degree = sh_degree
         self._xyz = torch.empty(0)
@@ -597,6 +661,9 @@ class GaussianModel:
         self.xyz_gradient_accum_abs_max = self.xyz_gradient_accum_abs_max[valid_points_mask]
         self.denom = self.denom[valid_points_mask]
         self.max_radii2D = self.max_radii2D[valid_points_mask]
+        if getattr(self, "hp_accum", None) is not None and self.hp_accum.shape[0] == valid_points_mask.shape[0]:
+            self.hp_accum = self.hp_accum[valid_points_mask]
+            self.hp_denom = self.hp_denom[valid_points_mask]
         if self.dsm_confidence.numel():
             self.dsm_confidence = self.dsm_confidence[valid_points_mask]
             self.dsm_anchor_id = self.dsm_anchor_id[valid_points_mask]
@@ -651,8 +718,12 @@ class GaussianModel:
         self.xyz_gradient_accum_abs_max = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
+        if getattr(self, "hp_accum", None) is not None:
+            self.hp_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
+            self.hp_denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
 
-    def densify_and_split(self, grads, grad_threshold, grads_abs, grad_abs_threshold, scene_extent, N=2):
+    def densify_and_split(self, grads, grad_threshold, grads_abs, grad_abs_threshold, scene_extent, N=2,
+                          extra=None, radii=None, screen_px=0.0, gate=None):
         n_init_points = self.get_xyz.shape[0]
         # Extract points that satisfy the gradient condition
         padded_grad = torch.zeros((n_init_points), device="cuda")
@@ -662,8 +733,29 @@ class GaussianModel:
         padded_grad_abs[:grads_abs.shape[0]] = grads_abs.squeeze()
         selected_pts_mask_abs = torch.where(padded_grad_abs >= grad_abs_threshold, True, False)
         selected_pts_mask = torch.logical_or(selected_pts_mask, selected_pts_mask_abs)
-        selected_pts_mask = torch.logical_and(selected_pts_mask,
-                                              torch.max(self.get_scaling, dim=1).values > self.percent_dense*scene_extent)
+        if extra is not None:  # DENS_* diagnostic selection (padded: points cloned this round are not split)
+            padded_extra = torch.zeros((n_init_points), device="cuda", dtype=torch.bool)
+            padded_extra[:extra.shape[0]] = extra
+            if gate is not None:  # DENS_GATE: extra selection only for gated-in Gaussians
+                padded_gate = torch.zeros((n_init_points), device="cuda", dtype=torch.bool)
+                padded_gate[:gate.shape[0]] = gate
+                selected_all = torch.logical_or(selected_pts_mask, padded_extra)
+                selected_pts_mask = torch.logical_or(selected_pts_mask, padded_extra & (padded_gate if os.environ.get("DENS_GATE_SPLIT_ONLY", "0") in ("", "0") else torch.ones_like(padded_gate)))
+            else:
+                selected_pts_mask = torch.logical_or(selected_pts_mask, padded_extra)
+        world_big = torch.max(self.get_scaling, dim=1).values > self.percent_dense*scene_extent
+        if screen_px > 0:      # DENS_SCREEN_SPLIT_PX: split by max screen radius in the window
+            padded_r = torch.zeros((n_init_points), device="cuda")
+            padded_r[:radii.shape[0]] = radii
+            big = padded_r >= screen_px
+            if gate is not None:  # gated-out Gaussians fall back to the original world-size rule
+                nogate_split = torch.logical_and(selected_all, big)
+                big = torch.where(padded_gate, big, world_big)
+        else:
+            big = world_big
+        selected_pts_mask = torch.logical_and(selected_pts_mask, big)
+        if screen_px > 0 and gate is not None:
+            self._dens_gate_split = (int(nogate_split.sum()), int((nogate_split & ~selected_pts_mask).sum()), int(selected_pts_mask.sum()))
 
         stds = self.get_scaling[selected_pts_mask].repeat(N,1)
         means =torch.zeros((stds.size(0), 3),device="cuda")
@@ -687,13 +779,30 @@ class GaussianModel:
         prune_filter = torch.cat((selected_pts_mask, torch.zeros(N * selected_pts_mask.sum(), device="cuda", dtype=bool)))
         self.prune_points(prune_filter)
 
-    def densify_and_clone(self, grads, grad_threshold, grads_abs, grad_abs_threshold, scene_extent):
+    def densify_and_clone(self, grads, grad_threshold, grads_abs, grad_abs_threshold, scene_extent,
+                          extra=None, radii=None, screen_px=0.0, gate=None):
         # Extract points that satisfy the gradient condition
         selected_pts_mask = torch.where(torch.norm(grads, dim=-1) >= grad_threshold, True, False)
         selected_pts_mask_abs = torch.where(torch.norm(grads_abs, dim=-1) >= grad_abs_threshold, True, False)
         selected_pts_mask = torch.logical_or(selected_pts_mask, selected_pts_mask_abs)
-        selected_pts_mask = torch.logical_and(selected_pts_mask,
-                                              torch.max(self.get_scaling, dim=1).values <= self.percent_dense*scene_extent)
+        if extra is not None:
+            if gate is not None:
+                selected_all = torch.logical_or(selected_pts_mask, extra)
+                selected_pts_mask = torch.logical_or(selected_pts_mask, extra & (gate if os.environ.get("DENS_GATE_SPLIT_ONLY", "0") in ("", "0") else torch.ones_like(gate)))
+            else:
+                selected_pts_mask = torch.logical_or(selected_pts_mask, extra)
+        world_small = torch.max(self.get_scaling, dim=1).values <= self.percent_dense*scene_extent
+        if screen_px > 0:
+            small = radii < screen_px
+            if gate is not None:
+                nogate_clone = torch.logical_and(selected_all, small)
+                small = torch.where(gate, small, world_small)
+        else:
+            small = world_small
+        selected_pts_mask = torch.logical_and(selected_pts_mask, small)
+        if screen_px > 0 and gate is not None:
+            self._dens_gate_clone = (int(nogate_clone.sum()), int((nogate_clone & ~selected_pts_mask).sum()), int(selected_pts_mask.sum()))
+        self._dens_last_clone = int(selected_pts_mask.sum())
         
         new_xyz = self._xyz[selected_pts_mask]
         new_features_dc = self._features_dc[selected_pts_mask]
@@ -720,20 +829,36 @@ class GaussianModel:
         # Check if grads_abs is not empty and contains valid values
         if grads_abs.numel() > 0 and not torch.isinf(grads_abs).any() and not torch.isnan(grads_abs).any():
             ratio = (torch.norm(grads, dim=-1) >= max_grad).float().mean()
-            try:
-                Q = torch.quantile(grads_abs.reshape(-1), 1 - ratio)
-            except Exception as e:
-                print("Warning: grads_abs tensor is empty or contains invalid values. Skipping quantile calculation.")
-                Q = 0.99
+            if mem_visible_subset_enabled():
+                # no try/except: torch.quantile's 2**24 element limit used to be swallowed here (Q=0.99 silently
+                # disabled abs-grad selection above 16.7M Gaussians); large_quantile has no size limit.
+                Q = large_quantile(grads_abs.reshape(-1), 1 - ratio)
+            else:
+                try:
+                    Q = torch.quantile(grads_abs.reshape(-1), 1 - ratio)
+                except Exception as e:
+                    print("Warning: grads_abs tensor is empty or contains invalid values. Skipping quantile calculation.")
+                    Q = 0.99
         else:
             print("Warning: grads_abs tensor is empty or contains invalid values. Skipping quantile calculation.")
             Q = 0.99  # or some default value
 
         before = self._xyz.shape[0]
-        self.densify_and_clone(grads, max_grad, grads_abs, Q, extent)
+        extra, radii, screen_px, capped, gate = self._dens_diag_selection()
+        if capped:  # DENS_MAX_POINTS reached: select nothing (postfix still resets the window stats)
+            max_grad, Q, extra = float("inf"), float("inf"), None
+        self.densify_and_clone(grads, max_grad, grads_abs, Q, extent, extra=extra, radii=radii, screen_px=screen_px, gate=gate)
         clone = self._xyz.shape[0]
-        self.densify_and_split(grads, max_grad, grads_abs, Q, extent)
+        self.densify_and_split(grads, max_grad, grads_abs, Q, extent, extra=extra, radii=radii, screen_px=screen_px, gate=gate)
         split = self._xyz.shape[0]
+        if extra is not None or screen_px > 0 or capped:
+            print(f"DENS: n={before} extra={0 if extra is None else int(extra.sum())} "
+                  f"clone={clone - before} split_new={split - clone} capped={capped}")
+            if gate is not None:
+                print(f"DENSGATE: gate_ok={float(gate.float().mean()):.4f} n_gate_ok={int(gate.sum())} "
+                      f"clone(ungated_rule,blocked,final)={getattr(self, '_dens_gate_clone', None)} "
+                      f"split(ungated_rule,blocked,final)={getattr(self, '_dens_gate_split', None)} "
+                      f"extra_pre={self._dens_extra_pre} extra_gated={0 if extra is None else int((extra & (gate if os.environ.get('DENS_GATE_SPLIT_ONLY', '0') in ('', '0') else torch.ones_like(gate))).sum())}")
         prune_mask = (self.get_opacity < min_opacity).squeeze()
         if max_screen_size:
             big_points_vs = self.max_radii2D > max_screen_size
@@ -746,6 +871,55 @@ class GaussianModel:
         prune = self._xyz.shape[0]
         # torch.cuda.empty_cache()
         return clone - before, split - clone, split - prune
+
+    @staticmethod
+    def _top_fraction(values, valid, frac):
+        """Boolean mask of the top `frac` of values among `valid` (sort-based; no torch.quantile size limit)."""
+        sel = torch.zeros_like(valid)
+        v = values[valid]
+        if frac <= 0 or v.numel() == 0:
+            return sel
+        k = max(1, int(round(frac * v.numel())))
+        thr = torch.topk(v, k, sorted=False).values.min()
+        return valid & (values >= thr) & (values > 0)
+
+    def _dens_diag_selection(self):
+        """Diagnostic densification options (gs_capacity follow-up, 2026-11-14); all off unless env vars are set.
+        DENS_MAXGRAD_FRAC: also select the top fraction by per-view max abs view-space gradient.
+        DENS_HP_FRAC: also select the top fraction by mean high-pass-residual gradient on SR tiles.
+        DENS_SCREEN_SPLIT_PX: split when the window max screen radius >= this, clone otherwise.
+        DENS_MAX_POINTS: stop adding points once the model has this many."""
+        f_max = float(os.environ.get("DENS_MAXGRAD_FRAC", "0") or 0)
+        f_hp = float(os.environ.get("DENS_HP_FRAC", "0") or 0)
+        screen_px = float(os.environ.get("DENS_SCREEN_SPLIT_PX", "0") or 0)
+        cap = int(float(os.environ.get("DENS_MAX_POINTS", "0") or 0))
+        n = self._xyz.shape[0]
+        capped = bool(cap and n >= cap)
+        extra = None
+        seen = self.denom.squeeze(-1) > 0
+        if f_max > 0:
+            extra = self._top_fraction(self.xyz_gradient_accum_abs_max.squeeze(-1), seen, f_max)
+        if f_hp > 0 and getattr(self, "hp_accum", None) is not None and self.hp_accum.shape[0] == n:
+            hseen = self.hp_denom.squeeze(-1) > 0
+            hv = (self.hp_accum / self.hp_denom.clamp_min(1)).squeeze(-1)
+            sel = self._top_fraction(hv, hseen, f_hp)
+            extra = sel if extra is None else (extra | sel)
+        radii = self.max_radii2D.clone() if screen_px > 0 else None
+        gate = None
+        if os.environ.get("DENS_GATE_FILE") and not capped and extra is not None and screen_px > 0 and (float(os.environ.get("DENS_GATE_OBS_K", "0") or 0) > 0
+                                                              or float(os.environ.get("DENS_GATE_AGREE_TAU", "0") or 0) > 0):
+            from scene.obs_gate import gate_mask  # DENS_GATE_*: observation / agreement gate
+            gate, _ = gate_mask(self._xyz)
+            self._dens_extra_pre = 0 if extra is None else int(extra.sum())
+        return extra, radii, screen_px, capped, gate
+
+    def add_hp_stats(self, grad, update_filter):
+        n = self._xyz.shape[0]
+        if getattr(self, "hp_accum", None) is None or self.hp_accum.shape[0] != n:
+            self.hp_accum = torch.zeros((n, 1), device="cuda")
+            self.hp_denom = torch.zeros((n, 1), device="cuda")
+        self.hp_accum[update_filter] += torch.norm(grad[update_filter, 2:], dim=-1, keepdim=True)
+        self.hp_denom[update_filter] += 1
 
     def add_densification_stats(self, viewspace_point_tensor, update_filter):
         self.xyz_gradient_accum[update_filter] += torch.norm(viewspace_point_tensor.grad[update_filter,:2], dim=-1, keepdim=True)

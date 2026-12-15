@@ -93,7 +93,6 @@ def main():
         scene = Scene(dataset, g, load_iteration=args.iteration)
         # Recover checkpoint prior/aux fields after the optional PLY sidecar.
         g.load_from_checkpoints(payload)
-        g.compute_3D_filter(cameras=scene.getTrainCameras())
         background = torch.tensor([1., 1., 1.] if dataset.white_background else [0., 0., 0.], device='cuda')
         with torch.no_grad():
             for camera in scene.getTestCameras()[:args.rgb_views]:

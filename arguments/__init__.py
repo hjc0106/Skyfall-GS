@@ -13,6 +13,7 @@ For inquiries contact george.drettakis@inria.fr
 
 import os
 import sys
+import math
 from argparse import ArgumentParser, Namespace
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,6 +31,53 @@ class IDUParams:
 class GroupParams:
     """Empty class to hold extracted parameter groups."""
     pass
+
+DSM_GEOMETRY_OPTIONS = (
+    'dsm_geometry', 'lambda_dsm_depth', 'lambda_dsm_coverage', 'lambda_dsm_guard',
+    'dsm_geometry_stage2_scale', 'dsm_depth_huber', 'dsm_depth_alpha_min',
+    'dsm_geometry_warmup', 'dsm_guard_clearance', 'dsm_guard_sigma', 'dsm_guard_sample',
+    'dsm_target_min_confidence', 'dsm_target_min_normal_z', 'dsm_target_max_height_jump',
+    'dsm_target_min_view_cos', 'dsm_target_border', 'dsm_depth_cache',
+)
+
+
+def validate_dsm_geometry_options(opt):
+    """Validate restored as well as CLI settings before any optimizer updates."""
+    if not isinstance(opt.dsm_geometry, bool):
+        raise ValueError('dsm_geometry must be a boolean')
+    nonnegative = (
+        'lambda_dsm_depth', 'lambda_dsm_coverage', 'lambda_dsm_guard',
+        'dsm_geometry_stage2_scale', 'dsm_guard_clearance', 'dsm_guard_sigma',
+        'dsm_target_max_height_jump',
+    )
+    unit_interval = (
+        'dsm_depth_alpha_min', 'dsm_target_min_confidence',
+        'dsm_target_min_normal_z', 'dsm_target_min_view_cos',
+    )
+    for name in nonnegative + unit_interval + ('dsm_depth_huber',):
+        value = getattr(opt, name)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise ValueError(name + ' must be finite')
+        if value < 0 or (name in unit_interval and value > 1):
+            raise ValueError(name + ' is outside its valid range')
+    if opt.dsm_depth_huber <= 0 or opt.dsm_depth_alpha_min <= 0:
+        raise ValueError('DSM depth Huber delta and alpha threshold must be positive')
+    for name, minimum in (('dsm_geometry_warmup', 0), ('dsm_guard_sample', 1), ('dsm_target_border', 0)):
+        value = getattr(opt, name)
+        if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+            raise ValueError(name + ' must be an integer >= ' + str(minimum))
+    if opt.dsm_guard_sample > 65536:
+        raise ValueError('dsm_guard_sample must not exceed 65536')
+    if not isinstance(opt.dsm_depth_cache, str):
+        raise ValueError('dsm_depth_cache must be a path string')
+    if opt.dsm_depth_cache:
+        path = Path(opt.dsm_depth_cache).expanduser().resolve()
+        if path.exists() and not path.is_dir():
+            raise ValueError('dsm_depth_cache must be a directory')
+        opt.dsm_depth_cache = str(path)
+    if opt.dsm_geometry:
+        opt.dsm_surface = False
+
 
 
 class ParamGroup:
@@ -64,10 +112,21 @@ class ParamGroup:
             arg_names.append(f"-{clean_name[0]}")
         
         # Add argument based on type
-        if clean_name == 'dsm_surface':
+        if clean_name in ('dsm_surface', 'dsm_geometry'):
             switches = group.add_mutually_exclusive_group()
-            switches.add_argument('--dsm_surface', dest=clean_name, action='store_true', default=final_default)
-            switches.add_argument('--no_dsm_surface', dest=clean_name, action='store_false')
+            switches.add_argument('--' + clean_name, dest=clean_name, action='store_true', default=final_default)
+            switches.add_argument('--no_' + clean_name, dest=clean_name, action='store_false')
+        elif clean_name in ("rasterizer_backend", "native_density_mode", "idu_refine_backend",
+                            "depth_loss_mode", "idu_sr_zoom"):
+            choices = {
+                "rasterizer_backend": ("diff_gauss",),
+                "native_density_mode": ("baseline",),
+                "idu_refine_backend": ("flowedit", "dloral"),
+                "depth_loss_mode": ("official", "finite_positive"),
+                "idu_sr_zoom": (2, 4),
+            }
+            group.add_argument(*arg_names, default=final_default, type=value_type,
+                               choices=choices[clean_name])
         elif value_type == bool:
             group.add_argument(*arg_names, default=final_default, action="store_true")
         else:
@@ -147,8 +206,8 @@ class ModelParams(ParamGroup):
             group.dsm_init = True
         elif group.dsm_init:
             raise ValueError('--dsm_init requires --dsm_prior')
-        if group.dsm_init_mode != 'replace_budgeted':
-            raise ValueError('Only the source B/C replace_budgeted initializer is supported')
+        if group.dsm_init_mode not in ('replace_budgeted', 'surface_coverage'):
+            raise ValueError('DSM initialization must be replace_budgeted or surface_coverage')
         if group.dsm_max_init_points <= 0 or min(group.dsm_tangent_scale, group.dsm_normal_scale) <= 0:
             raise ValueError('DSM point limit and scales must be positive')
         return group
@@ -161,6 +220,7 @@ class PipelineParams(ParamGroup):
         self.convert_SHs_python: bool = False
         self.compute_cov3D_python: bool = False
         self.debug: bool = False
+        self.rasterizer_backend: str = "diff_gauss"
         
         super().__init__(parser, "Pipeline Parameters")
 
@@ -221,6 +281,8 @@ class OptimizationParams(ParamGroup):
         self.lambda_pseudo_depth: float = 0.0
         self.num_pseudo_cams: int = 24
         self.target_std: float = 64.0
+        self.depth_loss_mode: str = "official"
+        self.native_density_mode: str = "baseline"
         
         # IDU (Iterative Dataset Update) parameters
         self._init_idu_params()
@@ -249,12 +311,41 @@ class OptimizationParams(ParamGroup):
         self.dsm_hold_iters: int = 5000
         self.dsm_decay_iters: int = 21000
         self.dsm_late_scale: float = 0.2
+        self.dsm_geometry: bool = False
+        self.lambda_dsm_depth: float = 0.05
+        self.lambda_dsm_coverage: float = 0.05
+        self.lambda_dsm_guard: float = 0.005
+        self.dsm_geometry_stage2_scale: float = 0.2
+        self.dsm_depth_huber: float = 1.0
+        self.dsm_depth_alpha_min: float = 0.95
+        self.dsm_geometry_warmup: int = 500
+        self.dsm_guard_clearance: float = 3.0
+        self.dsm_guard_sigma: float = 2.0
+        self.dsm_guard_sample: int = 65536
+        self.dsm_target_min_confidence: float = 0.5
+        self.dsm_target_min_normal_z: float = 0.7
+        self.dsm_target_max_height_jump: float = 2.0
+        self.dsm_target_min_view_cos: float = 0.2
+        self.dsm_target_border: int = 1
+        self.dsm_depth_cache: str = ""
         super().__init__(parser, "Optimization Parameters")
     
+    def extract(self, args: Namespace) -> GroupParams:
+        group = super().extract(args)
+        validate_dsm_geometry_options(group)
+        return group
+
     def _init_idu_params(self):
         """Initialize IDU-specific parameters."""
         # Basic IDU settings
         self.idu_no_curriculum: bool = False
+        self.idu_refine_backend: str = "flowedit"
+        self.idu_supervision_manifest: str = ""
+        self.idu_seed: int = 0
+        self.idu_episode_count: int = 0
+        self.idu_sr_supervision: str = ""
+        self.idu_sr_producer_checkpoint: str = ""
+        self.idu_sr_zoom: int = 2
         self.idu_episode_iterations: int = 10000
         self.idu_densify_until_iter: int = 7500
         self.idu_opacity_reset_interval: int = 5000
@@ -303,6 +394,7 @@ class OptimizationParams(ParamGroup):
     def _init_flowedit_params(self):
         """Initialize FlowEdit parameters."""
         self.idu_use_flow_edit: bool = False
+        self.flux_model_path: str = ""
         self.idu_flow_edit_n_min: int = 0
         self.idu_flow_edit_n_max: int = 15
         self.idu_flow_edit_n_max_end: int = -1  # -1 means not using sampling
@@ -318,6 +410,7 @@ class OptimizationParams(ParamGroup):
         self.idu_difix3d_timesteps: List[int] = [199]
         self.idu_difix3d_use_reference: bool = False
         self.idu_difix3d_prompt: str = "remove degradation"
+
 
 
 def get_combined_args(parser: ArgumentParser) -> Namespace:

@@ -183,7 +183,18 @@ def render_set(model_path, camera_path_name, iteration, views, gaussians, pipeli
     return imgs
 
 @torch.no_grad()
-def render_sets(dataset : ModelParams, iteration : int, pipeline : PipelineParams, camera_path, load_from_checkpoints: bool = False, depth: bool = False, save_images: bool = False, num_frames: int = 0):
+def render_sets(
+    dataset : ModelParams,
+    iteration : int,
+    pipeline : PipelineParams,
+    camera_path,
+    load_from_checkpoints: bool = False,
+    depth: bool = False,
+    save_images: bool = False,
+    num_frames: int = 0,
+    tone_grid_path: Optional[str] = None,
+    kernel_size_override: float = -1.0,
+):
     global writer
     
     if iteration == -1:
@@ -224,10 +235,17 @@ def render_sets(dataset : ModelParams, iteration : int, pipeline : PipelineParam
 
 
         scene = Scene(dataset, gaussians, load_iteration=iteration, shuffle=False)
+        if tone_grid_path:
+            assert os.environ.get("MEM_VISIBLE_SUBSET", "") in ("", "0"), (
+                f"MEM_VISIBLE_SUBSET must be unset/0 when using --tone_grid, got {os.environ.get('MEM_VISIBLE_SUBSET')}"
+            )
+            from scene.tone_grid import install_tone_grid
+            tstate = torch.load(tone_grid_path, map_location="cpu", weights_only=False)
+            install_tone_grid(gaussians, tstate)
         scale_factor = dataset.resolution
         bg_color = [1,1,1] if dataset.white_background else [0, 0, 0]
         background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
-        kernel_size = dataset.kernel_size
+        kernel_size = float(kernel_size_override) if kernel_size_override >= 0.0 else dataset.kernel_size
 
         # Read camera path json
         with open(camera_path, 'r') as file:
@@ -284,6 +302,10 @@ if __name__ == "__main__":
     parser.add_argument("--save_images", action="store_true")
     parser.add_argument("--num_frames", type=int, default=0, 
                        help="Number of frames to render and save (0 = all frames)")
+    parser.add_argument("--tone_grid", type=str, default=None,
+                       help="Optional path to a trained low-frequency 3D ToneGrid checkpoint (.pt)")
+    parser.add_argument("--kernel_size_override", type=float, default=-1.0,
+                       help="Override 2D EWA screen-space kernel_size (>= 0; e.g., 1.0 for 1px AA)")
     
     args = get_combined_args(parser)
     print("Rendering " + args.model_path)
@@ -293,4 +315,4 @@ if __name__ == "__main__":
 
     render_sets(model.extract(args), args.iteration, pipeline.extract(args), 
                 args.camera_path, args.load_from_checkpoints, args.depth, 
-                args.save_images, args.num_frames)
+                args.save_images, args.num_frames, args.tone_grid, args.kernel_size_override)
